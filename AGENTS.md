@@ -15,7 +15,7 @@
 ## 0b. Публичное зеркало
 
 Репозиторий на GitHub: **https://github.com/PS3Forever12/trickweb360** (ветка `main`,
-публичный). Там же `release/Test71-ffmpeg-css/` с готовым XEX и шрифтами.
+публичный). Там же `release/Test73-simd-fix/` с готовым XEX и шрифтами.
 Ссылки для нейросетей и способ перезаливки — `docs/ONLINE.md`. В git не входят
 `deps/`, `xenon-libs/`, `xsdk-gcc/`, `toolchain-work/`, `build-release/` — они
 восстанавливаются скриптами из `scripts/`.
@@ -86,7 +86,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
    (у нас из-за этого FFmpeg собирается с `--disable-gpl`). Если добавляешь библиотеку —
    сразу положи её текст лицензии в `LICENSES/` и строку в таблицу.
 
-## 4. Текущее состояние (Test71-ffmpeg-css — это `latest`)
+## 4. Текущее состояние (Test73-simd-fix — это `latest`)
 
 | тест | что внутри | sha256 |
 |---|---|---|
@@ -99,7 +99,9 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 | Test68-a-queue | A во время загрузки не молчит (очередь), B обрывает сетевые запросы layout | `b200179dfdd73116…` |
 | Test69-speed-images | `markup_prune.c` (−19…−47 % байт, −17…−24 % парса), кэш глифов (скролл ×1,4–2,4), стек навигации 4 МБ, GIF через libnsgif и BMP через libnsbmp | `63eba5c7bdab2e2d…` |
 | Test70-cancel-fix | отмена вместо очереди A (+ запрет второго потока на тот же `nav`, флаг ставится до `pthread_create`), честный `parse_ms`, `css_deadline` удалён, memguard без потолка 2 МБ | `455c46a1b3a6982b…` |
-| **Test71-ffmpeg-css** | H.264 через FFmpeg (Baseline/Main/High) поверх API h264bsd без правки `video_mp4.c`; санитайзер CSS `markup_css_sanitize()` (MDN: parse 1043→305 мс на x86); лимит CSS 18 файлов/1 МБ; очередь A удалена совсем (A = отмена); verbatim-стек в pruner; HLS принимает Main/High | `7efd6fa8af70a9cf…` |
+| Test71-ffmpeg-css | H.264 через FFmpeg (Baseline/Main/High) поверх API h264bsd без правки `video_mp4.c`; санитайзер CSS `markup_css_sanitize()` (MDN: parse 1043→305 мс на x86); лимит CSS 18 файлов/1 МБ; очередь A удалена совсем (A = отмена); verbatim-стек в pruner; HLS принимает Main/High | `7efd6fa8af70a9cf…` |
+| Test72-simd | AltiVec SIMD на Xenon: libjpeg-turbo `WITH_SIMD=1` (2794 VMX-инстр.) и zlib-ng VMX (`adler32_vmx`+`slide_hash_vmx`, форсированный `HAVE_VMX`, без runtime-детекта и без POWER8/9); в XEX 4350 VMX и **0 VSX**. ⚠️ В этой сборке libjpeg был собран БЕЗ `WITH_JPEG8=ON` — `JPEG_LIB_VERSION 62` против 80 у заголовков (ABI-рассинхрон). Исправлено в Test73 |
+| **Test73-simd-fix** | libjpeg пересобран с родными опциями (`WITH_JPEG8=ON`, `JPEG_LIB_VERSION 80`, diff jconfig — только `WITH_SIMD`) + AltiVec; zlib оставлен generic (VMX недостижим без Linux auxv runtime-детекта); санитайзер CSS также режет `@media print`; в XEX 4288 VMX, 0 VSX | `7e734627a6d3f7eb…` |
 
 Размер XEX вырос 9,11 МБ → 11,35 МБ (PlutoVG + HarfBuzz + WOFF2). 211 проверенных страниц образа.
 
@@ -120,6 +122,34 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
    размеры в макроблоках, коды `H264BSD_RDY/PIC_RDY/ERROR`), внутри — libavcodec.
    Включается `-DXB360_H264_FFMPEG=ON` (стоит в `scripts/configure-release.sh`);
    с `OFF` — прежний h264bsd. `video_mp4.c` не редактирован ни в том, ни в другом случае.
+
+## 4c. GPU и SIMD: что реально работает и где выигрыш
+
+GPU в браузере уже используется, но не для вёрстки страницы:
+- **present/resolve**: каждый кадр собирается в CPU-canvas (`layout_litehtml.cpp`),
+  затем `xsdk_gpu_set_target` + `xsdk_gpu_resolve` выкладывает его в системную
+  поверхность, `xsdk_present_end()` показывает. Текстовый/UI-слой (xsdk_text_draw)
+  тоже GPU-глифы.
+- **Видео YUV** (`XB360_VIDEO_GPU_YUV`): плоскости идут прямо в GPU-текстуры
+  (`draw_video_yuv`, 3 текстуры L8, один вызов `xsdk_gpu_draw`).
+- **Просмотр картинок**: `browser_image_draw_rect` -> `xsdk_texture_upload` +
+  один квад на GPU (`image_view.c`).
+
+Полный GPU-рендер страницы (litehtml рисует в CPU-буфер 1220×664×4 = 3,1 МБ)
+значит переписать canvas-адаптер litehtml на текстуры по типам примитивов
+(fill/text/image/градиенты/клипы) — это отдельный крупный проект, в рамках
+текущей архитектуры ускорения почти не даст: тяжёлые места — парсинг/layout и
+глифы, а не финальный блит.
+
+Реальный выигрыш даёт **AltiVec (VMX) на CPU**. В Test72:
+- libjpeg-turbo: `WITH_SIMD=1 -maltivec` -> 2794 VMX-инструкции в libjpeg.a;
+- zlib-ng: `HAVE_VMX=ON` форсировано (проба ищет Linux `getauxval`, на bare-metal
+  не работает), `WITH_RUNTIME_CPU_DETECTION=OFF`, `WITH_POWER8/9=OFF`, `-mno-vsx`
+  -> `adler32_vmx` + `slide_hash_vmx` в библиотеке;
+- в итоговом XEX: 4350 VMX-инструкций, **0 VSX** (VSX на Xenon нет — уронил бы приставку).
+
+FFmpeg по-прежнему собран с `--disable-altivec` (H.264/AAC — скалярный C):
+его PPC-SIMD рассчитан на POWER8/VSX, включать без аудита инструкций нельзя.
 
 ## 5. Как устроены ключевые места
 

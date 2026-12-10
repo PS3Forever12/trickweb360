@@ -95,6 +95,53 @@ static void css_strip_custom_properties(char *text, size_t *length)
     *length = out;
 }
 
+
+/* Test73: блоки @media print на экране не рендерятся никогда, но litehtml их
+ * парсит и применяет к дереву.  Консервативно удаляем только те, где запрос
+ * начинается с "print" (или "only print") и не содержит screen/all через
+ * запятую — смешанные списки не трогаем. */
+static void css_drop_media_print(char *text, size_t *length)
+{
+    size_t size = *length, out = 0, at = 0;
+    while (at < size) {
+        if (text[at] == '@' && css_at_here(text, size, at + 1, "media")) {
+            size_t brace = at;
+            while (brace < size && text[brace] != '{' && text[brace] != ';')
+                ++brace;
+            if (brace < size && text[brace] == '{') {
+                /* прелюдия между "@media" и '{' */
+                const char *p = text + at + 6, *endp = text + brace;
+                while (p < endp && isspace((unsigned char)*p))
+                    ++p;
+                if (endp - p >= 5 && !strncmp(p, "only", 4) &&
+                    (p[4] == ' ' || p[4] == '\t')) {
+                    p += 4;
+                    while (p < endp && isspace((unsigned char)*p))
+                        ++p;
+                }
+                bool is_print = endp - p >= 5 && !strncmp(p, "print", 5) &&
+                    (p + 5 == endp || isspace((unsigned char)p[5]) || p[5] == '(' || p[5] == ',');
+                bool has_screen = false;
+                if (is_print) {
+                    /* смешанный список «print, screen …» не трогаем целиком */
+                    const char *q = p;
+                    while ((q = strstr(q, "screen")) && q < endp) {
+                        has_screen = true;
+                        break;
+                    }
+                }
+                if (is_print && !has_screen) {
+                    at = css_block_end(text, size, at);
+                    continue;
+                }
+            }
+        }
+        text[out++] = text[at++];
+    }
+    text[out] = 0;
+    *length = out;
+}
+
 char *markup_css_sanitize(const char *css, size_t length, size_t *out_size)
 {
     if (!css || length < 64)
@@ -102,7 +149,8 @@ char *markup_css_sanitize(const char *css, size_t length, size_t *out_size)
     const char *marker = strstr(css, "@supports");
     const char *marker2 = strstr(css, "@layer");
     const char *marker3 = strstr(css, "--");
-    if (!marker && !marker2 && !marker3)
+    const char *marker4 = strstr(css, "@media print");
+    if (!marker && !marker2 && !marker3 && !marker4)
         return NULL;
     char *work = malloc(length + 1);
     if (!work)
@@ -110,6 +158,8 @@ char *markup_css_sanitize(const char *css, size_t length, size_t *out_size)
     memcpy(work, css, length);
     work[length] = 0;
     size_t size = length;
+
+    css_drop_media_print(work, &size);
 
     static const char *const dropped[] = {
         "@supports", "@property", "@counter-style", "@keyframes",

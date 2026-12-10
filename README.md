@@ -1,6 +1,6 @@
 # TrickWeb360 — браузер для Xbox 360
 
-Текущая сборка: **Test71-ffmpeg-css** (`/mnt/d/1/XB360-WEB-RELEASE/latest`).
+Текущая сборка: **Test73-simd-fix** (`/mnt/d/1/XB360-WEB-RELEASE/latest`).
 XEX2, PowerPC Xenon (big-endian), 362 МБ RAM, вывод 1280×720.
 
 ## Что это
@@ -17,7 +17,8 @@ XEX2, PowerPC Xenon (big-endian), 362 МБ RAM, вывод 1280×720.
 | HTML | Lexbor (prepass: чистка и переписывание lazy/srcset) → **litehtml + gumbo** (CSS-каскад, layout, paint) |
 | CSS | санитайзер polyfill-конструкций (`@supports`, `@layer`, `--custom properties`) — без него litehtml деградировал на 20× |
 | шрифты | stb_truetype + **HarfBuzz** (арабский/иврит/индийские), 5 TTF начертаний + **WOFF2** с сайтов |
-| изображения | libjpeg-turbo (scale-on-load), libwebp, **PlutoSVG/PlutoVG**, GIF через **libnsgif**, BMP через **libnsbmp**, PNG через stb |
+| изображения | libjpeg-turbo (**AltiVec SIMD**, scale-on-load), libwebp, **PlutoSVG/PlutoVG**, GIF через **libnsgif**, BMP через **libnsbmp**, PNG через stb |
+| gzip | **zlib-ng с AltiVec** (`adler32_vmx`/`slide_hash_vmx`); POWER8/VSX выключены — на Xenon их нет |
 | JS | **QuickJS-NG 0.18** с намеренно крошечным DOM-API (`__text/__setText/__hidden/__class/__nodeId`…), антибот-гейт обходится нативно (`gate.c`: PoW sha256) |
 | видео | MP4-демукс minimp4 + `video_range.c` (byte ranges), декодер **H.264 через FFmpeg** (`h264_ffmpeg/` — прослойка с API h264bsd: Baseline/Main/High, CABAC, B-кадры), звук AAC через libavcodec; HLS для коротких незашифрованных VOD |
 
