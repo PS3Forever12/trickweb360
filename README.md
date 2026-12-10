@@ -1,7 +1,7 @@
 # TrickWeb360 — браузер для Xbox 360
 
-Текущая сборка: **Test76-fullrender-htmlayout** (`/mnt/d/1/XB360-WEB-RELEASE/latest`),
-`default.xex` sha256 `9c55f4d39ecad0989475d9ecc11659d9471e450a3515211cd610a3c94161fbeb`, 9 646 080 байт.
+Текущая сборка: **Test77-wiki-traces-jpeg-generic** (`/mnt/d/1/XB360-WEB-RELEASE/latest`),
+`default.xex` sha256 `df9cdaf9e53548ffb669c372ab287a4717ef7026baa60b8b68f96957bb5b1f37`, 9 580 544 байта.
 XEX2, PowerPC Xenon (big-endian), ~450 МБ кучи тайтла. Вывод — то разрешение, которое сообщает
 сама приставка (браузер его опрашивает и подстраивается).
 
@@ -65,7 +65,7 @@ Aurora/XeXMenu. Без шрифтов XEX работает, но останет�
 | правый стик | курсор (наведение на ссылки) |
 | **A** | перейти по ссылке под курсором; в списке ссылок — открыть выбранную; во время загрузки — **отменить** |
 | **B** | назад; во время загрузки — отменить загрузку |
-| **Y** | меню браузера (Address, Back, Forward, Reload, Home, Page links, New tab, Close tab, Text zoom, Diagnostics, Search page, **Screen mode**) |
+| **Y** | меню браузера (Address, Back, Forward, Reload, Home, Page links, New tab, Close tab, Text zoom, Diagnostics, Search page, **Screen mode**, **Images: on/off**) |
 | **Start** | список ссылок страницы |
 | **X** | перезагрузить |
 | левый стик / D-pad | прокрутка |

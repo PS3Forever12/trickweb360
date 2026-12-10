@@ -526,8 +526,15 @@ struct engine {
         }
         picture slot;
         slot.url = url;
+        /* Трасса до/после декодера: обрыв лога сразу после "begin" означает,
+         * что падает сам декодер (JPEG/SVG/WebP), а не обход дерева. */
+        log("layout: image begin bytes=%zu url=%.96s", bytes, url.c_str());
+        const clock::time_point decode_started = clock::now();
         enum image_result result = browser_image_decode_page(body, bytes, &slot.image);
         std::free(body);
+        log("layout: image %s w=%u h=%u ms=%u", result == IMAGE_READY ? "ready" : "rejected",
+            result == IMAGE_READY ? slot.image.width : 0u,
+            result == IMAGE_READY ? slot.image.height : 0u, ms_since(decode_started));
         if (result != IMAGE_READY || !slot.image.pixels) {
             browser_image_release(&slot.image);
             ++images_failed;
@@ -584,8 +591,10 @@ struct engine {
         return out;
     }
 
-    bool build_tree(hl_node *parent, lxb_dom_node_t *node, const std::string &css_base)
+    bool build_tree(hl_node *parent, lxb_dom_node_t *node, const std::string &css_base, unsigned depth = 0)
     {
+        if (depth > 160)
+            return false;               /* глубина вложенности: на 4 МБ стеке воркера это предел */
         if (clock::now() >= hard_stop)
             return false;
         for (lxb_dom_node_t *child = node->first_child; child; child = child->next) {
@@ -593,9 +602,11 @@ struct engine {
                 std::string body = text_of(child);
                 if (!body.empty()) {
                     hl_node *n = hl_node_create_text(doc, body.c_str());
+                    if (!n)
+                        continue;
                     if (parent)
                         hl_node_append_child(parent, n);
-                    else
+                    else if (!hl_document_get_root(doc))
                         hl_document_set_root(doc, n);
                     ++nodes;
                 }
@@ -635,6 +646,7 @@ struct engine {
             if (tag == "details" && !lxb_dom_element_has_attribute(lxb_dom_interface_element(child),
                                                                   reinterpret_cast<const lxb_char_t *>("open"), 4)) {
                 hl_node *n = hl_node_create_element(doc, tag.c_str());
+                if (!n) continue;
                 auto ref = std::make_unique<node_ref>();
                 ref->dom = child;
                 ref->tag = tag;
@@ -648,11 +660,19 @@ struct engine {
                 ++nodes;
                 for (lxb_dom_node_t *t = child->first_child; t; t = t->next)
                     if (t->type == LXB_DOM_NODE_TYPE_ELEMENT && tag_name(t) == "summary")
-                        build_tree(n, t, css_base);
+                        build_tree(n, t, css_base, depth + 1);
                 continue;
             }
 
-            hl_node *n = hl_node_create_element(doc, tag.c_str());
+            hl_node *n = hl_node_create_element(doc, tag.empty() ? "div" : tag.c_str());
+            if (!n) {                     /* движок вернул NULL (исключение/память внутри) */
+                log("layout: tree no-node at=%u tag=%.24s", nodes, tag.c_str());
+                continue;
+            }
+            if ((nodes & 0xFF) == 0)      /* каждые 256 элементов: где именно идём */
+                log("layout: tree at=%u el=%u depth=%u tag=%.24s pics=%u", nodes,
+                    static_cast<unsigned>(refs.size()), depth, tag.c_str(),
+                    static_cast<unsigned>(pictures.size()));
             auto ref = std::make_unique<node_ref>();
             ref->dom = child;
             ref->tag = tag;
@@ -740,7 +760,7 @@ struct engine {
             else
                 hl_node_append_child(parent, n);
             ++nodes;
-            build_tree(n, child, next_base);
+            build_tree(n, child, next_base, depth + 1);
         }
         return true;
     }

@@ -50,6 +50,10 @@
  * Страница при этом занимает ВЕСЬ экран, а HUD рисуется поверх неё. */
 enum { PAGE_TEXT_BYTES = 16 * 1024 };
 static struct browser_display g_display;
+/* Картинки можно выключить (меню → Images). Нужно не для «экономии», а как
+ * штатный обходной путь: если декодер какого-то формата падает на железе,
+ * страница всё равно открывается и читается. Значение хранится в game:/images.txt. */
+static bool g_images_enabled = true;
 #define PAGE_MARGIN ((int32_t)g_display.margin)
 #define PAGE_TOP ((int32_t)g_display.top)
 #define PAGE_FOOTER ((int32_t)g_display.footer)
@@ -337,7 +341,7 @@ static bool snapshot_layout(struct navigation *nav, const char *address, bool ex
 #endif
     struct browser_image image = {0};
     struct browser_layout *layout = browser_layout_open_viewport(markup, length, address,
-        external ? load_layout_style : NULL, external ? load_layout_image : NULL,
+        external ? load_layout_style : NULL, external && g_images_enabled ? load_layout_image : NULL,
         nav->viewport_width, nav->viewport_height, &image);
     free(markup);
     if (!layout)
@@ -439,7 +443,7 @@ static void paint_search_results(struct navigation *nav, const char *query, size
     }
 #ifdef XB360_LAYOUT
     nav->layout = browser_layout_open_viewport(markup, used, nav->effective_url,
-        load_layout_style, load_layout_image,
+        load_layout_style, g_images_enabled ? load_layout_image : NULL,
         nav->viewport_width, nav->viewport_height, &nav->image);
 #else
     nav->layout = browser_layout_open_viewport(markup, used, nav->effective_url, NULL, NULL,
@@ -1234,7 +1238,7 @@ static void *navigate(void *context)
                    nav->dom_nodes, nav->prepass_images, page.size, free_mb, layout_allowed);
     unsigned long long layout_started = monotonic_ms();
     nav->layout = browser_layout_open_viewport(page.body, page.size, nav->effective_url,
-                load_layout_style, load_layout_image,
+                load_layout_style, g_images_enabled ? load_layout_image : NULL,
                 nav->viewport_width, nav->viewport_height, &nav->image);
     nav->layout_ms = (unsigned)(monotonic_ms() - layout_started);
     if (atomic_load(&nav->cancel)) {
@@ -1595,7 +1599,7 @@ enum { TAB_LIMIT = 4, KEY_COLUMNS = 15 };
 enum panel { PAGE, MENU, LINKS, KEYBOARD, IMAGE_FULL };
 enum command { ADDRESS, PREVIOUS, FORWARD, RELOAD, HOME, OPEN_LINKS,
                NEW_TAB, CLOSE_TAB, ZOOM, DIAGNOSTICS, SEARCH_PAGE, DISPLAY_MODE,
-               COMMAND_COUNT };
+               IMAGES_TOGGLE, COMMAND_COUNT };
 enum app_screen { SCREEN_HOME, SCREEN_MEDIA_BROWSER, SCREEN_SEARCH, SCREEN_SITE, SCREEN_BROWSER };
 
 static bool media_url(const char *url)
@@ -1610,7 +1614,8 @@ static bool media_url(const char *url)
 
 static const char *const command_names[COMMAND_COUNT] = {
     "Address", "Back", "Forward", "Reload", "Home", "Page links",
-    "New tab", "Close tab", "Text zoom", "Diagnostics", "Search page", "Screen mode"
+    "New tab", "Close tab", "Text zoom", "Diagnostics", "Search page", "Screen mode",
+    "Images: on/off"
 };
 static const char keys[] =
     "abcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
@@ -2735,6 +2740,19 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             panel = PAGE;
             break;
         }
+        case IMAGES_TOGGLE:
+            g_images_enabled = !g_images_enabled;
+            FILE *images_setting = fopen("game:/images.txt", "wb");
+            if (images_setting) {
+                fprintf(images_setting, "%s\n", g_images_enabled ? "on" : "off");
+                fclose(images_setting);
+            }
+            snprintf(nav->result, sizeof(nav->result),
+                     "Картинки %s. Перезагрузи страницу (X), чтобы применить.",
+                     g_images_enabled ? "включены" : "выключены");
+            panel = PAGE;
+            xsdk_log_write("images: %s", g_images_enabled ? "on" : "off");
+            break;
         case COMMAND_COUNT: break;
         }
 
@@ -3175,9 +3193,16 @@ int main(void)
     if (NT_SUCCESS(xsdk_gpu_open())) {
         /* Сохранённый вручную аспект (меню → Screen mode) читаем ДО опроса: он меняет
          * выбор поверхности, но не отменяет ответ приставки. */
+        FILE *images_file = fopen("game:/images.txt", "rb");
+        if (images_file) {
+            char word[8] = {0};
+            if (fgets(word, sizeof(word), images_file) && !strncmp(word, "off", 3))
+                g_images_enabled = false;
+            fclose(images_file);
+        }
+        DbgPrint("TrickWeb360: images %s\n", g_images_enabled ? "on" : "off");
         FILE *setting = fopen("game:/display.txt", "rb");
-        if (setting) {
-            char word[16] = {0};
+        if (setting) {            char word[16] = {0};
             if (fgets(word, sizeof(word), setting)) {
                 if (!strncmp(word, "auto", 4)) browser_display_set_choice(DISPLAY_ASPECT_AUTO);
                 else if (!strncmp(word, "4:3", 3)) browser_display_set_choice(DISPLAY_ASPECT_4_3);
