@@ -1,41 +1,50 @@
-# Контекст TrickWeb360 в сети (для любой нейросети)
+# Контекст TrickWeb360 в сети
 
-Собрано 2026-12-10 из сборки `Test69-speed-images`. Ссылки — dpaste.org,
-срок хранения «never expires», доступ только по прямой ссылке (не индексируется).
-Сырой текст: добавить `/raw` к URL.
+## Основной источник — GitHub (публично, бессрочно)
 
-| содержимое | размер | ссылка |
-|---|---|---|
-| **CONTEXT-FULL**: `AGENTS.md` (правила, структура, состояние), `docs/HANDOFF.md`, `docs/AGENT-SETUP.md`, все отчёты Test55…Test69, стратегия развития, индекс исходников с sha256 | 163 КБ | https://dpaste.org/g7dcg |
-| **SOURCES-1 (ядро)**: `console.c`, `renderer.[ch]`, `renderer_lexbor.c`, `html_preprocess.[ch]`, `markup_prune.[ch]`, `charset.[ch]` | 214 КБ | https://dpaste.org/Twz1f |
-| **SOURCES-2 (рендер)**: `layout_litehtml.[ch]`, `image_decode.[ch]`, `media_fit.[ch]` | 103 КБ | https://dpaste.org/G0oaw |
-| **SOURCES-3 (сеть/JS/экраны)**: `transport.[ch]`, `gate.[ch]`, `page_script.[ch]`, `site_screen`, `search_screen`, `home_screen` | 85 КБ | https://dpaste.org/8m4eN |
+**https://github.com/PS3Forever12/trickweb360** (ветка `main`)
 
-Резервное зеркало CONTEXT-FULL (чистый текст): https://termbin.com/y5mz
+| зачем нужен | ссылка |
+|---|---|
+| правила, структура, состояние проекта, очередь задач | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/AGENTS.md |
+| что не закончено и первые команды после подключения | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/docs/HANDOFF.md |
+| как подключить агента (Codex/Claude/Gemini) | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/docs/AGENT-SETUP.md |
+| история сборок Test55…Test70 | https://github.com/PS3Forever12/trickweb360/tree/main/docs/reports |
+| стратегию развития | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/docs/reports/%D1%81%D1%82%D1%80%D0%B0%D1%82%D0%B5%D0%B3%D0%B8%D1%8F_%D1%80%D0%B0%D0%B7%D0%B2%D0%B8%D1%82%D0%B8%D1%8F_%D0%B1%D1%80%D0%B0%D1%83%D0%B7%D0%B5%D1%80%D0%B0.md |
+| код | https://github.com/PS3Forever12/trickweb360/tree/main/gui-sources/native |
+| сборка/зависимости | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/scripts/configure-release.sh , https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/scripts/deps.tsv |
+| готовый XEX последнего теста | https://github.com/PS3Forever12/trickweb360/tree/main/release |
+
+В git намеренно не входят (восстанавливаются скриптами): `deps/`, `xenon-libs/`,
+`xsdk-gcc/`, `toolchain-work/`, `build-release/`, `bin/`, `*.bak-*`.
 
 ## Как дать это нейросети
 
-- Модель читает URL → дать ссылку на CONTEXT-FULL + нужную часть исходников, сказать
-  «прочитай сначала контекст, потом код».
-- Модель без интернета → скачать по `/raw` и вставить текст (CONTEXT-FULL ≈ 163 КБ ≈ 45–50 тыс.
-  токенов; SOURCES-1 ≈ 214 КБ).
-- Маленькое окно контекста → только CONTEXT-FULL для вопросов по плану/архитектуре;
-  `SOURCES-2` для рендера/шрифтов, `SOURCES-3` для сети и JS.
+1. **Модель с доступом к URL/репозиториям** — дай ссылку на `AGENTS.md` и скажи
+   «прочитай AGENTS.md, затем docs/HANDOFF.md, потом нужные файлы из
+   gui-sources/native».
+2. **Модель без интернета** — скопируй целиком `AGENTS.md` (20 КБ) + нужный файл кода.
+   Для вопросов по рендеру — `layout_litehtml.cpp` + `image_decode.c`; по кнопкам и
+   загрузке — `console.c`; по скорости — `markup_prune.c`.
+3. **Очень маленькое окно** — достаточно `AGENTS.md`, разделы 0–4 и 7.
 
-## Что не выложено намеренно
+## Зеркала в виде одноместных паст (на случай, если GitHub недоступен)
 
-`default.xex` и шрифты (тяжёлые бинарники), `deps/`, `xenon-libs/`, `build-release/` —
-всё восстанавливается скриптами `scripts/fetch-deps.sh`, `scripts/build-deps.sh`,
-`scripts/build-vendor-libs.sh` и `scripts/configure-release.sh`.
+| файл | ссылка |
+|---|---|
+| CONTEXT-FULL (AGENTS + HANDOFF + AGENT-SETUP + все отчёты Test55…Test66 + стратегия + индекс sha256) | https://dpaste.org/g7dcg |
+| SOURCES-1: console.c, renderer*, html_preprocess, markup_prune, charset | https://dpaste.org/Twz1f |
+| SOURCES-2: layout_litehtml, image_decode, media_fit | https://dpaste.org/G0oaw |
+| SOURCES-3: transport, gate, page_script, экраны | https://dpaste.org/8m4eN |
+| резервное зеркало CONTEXT-FULL (чистый текст) | https://termbin.com/y5mz |
 
-## Как перезалить после изменений
+Сырой текст пасты — добавить `/raw` к URL. Пасты собраны до Test70; самый свежий
+материал всегда в GitHub.
+
+## Перезаливка после изменений
 
 ```bash
-bash /root/build-context-pack-run.sh    # пересобирает CONTEXT-FULL.md
-bash /root/build-source-packs-run.sh    # пересобирает SOURCES-1..3
-bash /root/upload-packs-never-run.sh    # грузит на dpaste и печатает новые URL
+bash tools/build-context-pack.sh && bash tools/build-source-packs.sh && bash tools/upload-packs-never.sh   # пасты
+git add -A && git commit -m "…" && git push            # GitHub (нужен токен с repo)
 ```
 
-Скрипты лежат в `tools/` (`build-context-pack.sh`, `build-source-packs.sh`,
-`upload-packs.sh`, `upload-packs-never.sh`, `verify-links.sh`), сами пакеты —
-в `/root/trickweb360-context/`, актуальные ссылки — в `docs/upload-links.txt`.

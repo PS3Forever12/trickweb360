@@ -4,10 +4,13 @@
 
 ## Состояние на момент передачи
 
-- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test69-speed-images`
-  (`default.xex` 11 399 168 байт, sha256 `63eba5c7bdab2e2d8aa75073357cc53f5f653ebafe743adefb79a3e884aaff68`)
+- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test70-cancel-fix`
+  (`default.xex` 11 399 168 байт, sha256 `ae7eee57c6efdc5a374cd08f16740b51141aa82a0ce129aeb4bd06465a74b83d`)
+- Публичное зеркало: https://github.com/PS3Forever12/trickweb360 (`main`, включает
+  `release/Test70-cancel-fix/`); ссылки для нейросетей — `docs/ONLINE.md`
 - Цепочка последних сборок: Test65-links → Test66-visual-libs → Test67-quickjs018 →
-  Test68-a-queue → **Test69-speed-images** (все лежат в `/mnt/d/1/XB360-WEB-RELEASE/`, отчёты в `docs/reports/`)
+  Test68-a-queue → Test69-speed-images → **Test70-cancel-fix** (все лежат в
+  `/mnt/d/1/XB360-WEB-RELEASE/`, отчёты в `docs/reports/`)
 - Артефакт сборки: `build-release/TrickWeb360.xex` (тот же, что в релизе)
 - Все vendored-исходники уже внутри репозитория: `deps/{plutosvg,plutovg,woff2,zlib-ng,opus,sheenbidi,harfbuzz,libnsgif,libnsbmp}`
   (без `.git`), кросс-собранные `.a` — в `xenon-libs/{zlib-ng,opus,sheenbidi,harfbuzz,media}`
@@ -28,21 +31,35 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 Если конфигурирование падает на `Missing Test40 release input` — не хватает переменных из
 `scripts/deps.tsv` / `scripts/build-deps.sh` / `scripts/build-vendor-libs.sh` (запустить их).
 
+## Что починено в Test70 (см. docs/reports/отчёт_Test70-cancel-fix.md)
+
+1. `nav->alive` + `pending_url`: A больше не «становится в очередь», вторая навигация
+   не стартует поверх живого потока (устранена гонка, портившая `nav->layout/nav->image`).
+2. `site_pending/site_started_ms` ставятся на старте каждой навигации → `parse_ms` честный.
+3. `css_deadline` удалён из `layout_litehtml.cpp` (был в конструкторе, съедал бюджет CSS
+   до первого `import_css`), остались лимиты 6 файлов / 512 КБ.
+4. `LAYOUT_DOM_MULTIPLIER 128 → 8`, потолок 2 МБ убран, нижняя граница 1 МБ.
+
+Бэкапы: `console.c.bak-cancel-122406`, `console.c.bak-parsems-122417`,
+`layout_litehtml.cpp.bak-cssbudget-122417`, `console.c.bak-memguard-122417`.
+
 ## Что ждёт ответа пользователя
 
 1. Можно ли трогать `video_mp4.c` ради FFmpeg H.264 (High profile). Библиотека уже собрана —
    нужен только код-обвязка (`avcodec_send_packet`/`receive_frame` → `struct yuv_storage`).
-2. Результат теста Test69 на консоли: строки `html: pruned bytes=…`, новые значения
-   `layout: parse ms=`, плавность скролла, `input: A queued while loading …` и
-   `navigation: cancelled by B …`. Лог: `E:\XB360-WEB-Test40\default.log`.
+2. Результат теста Test70 на консоли: `input: A during load -> cancel, pending url=…`,
+   `input: pending navigation starts url=…` (и отсутствие строк `A queued`),
+   `site: navigation started t=…`, `site: metrics parse_ms=` без чужих 90 секунд,
+   `layout: css …` с `applied>0`, `layout: begin … allowed=` в мегабайтах.
+   Лог: `E:\XB360-WEB-Test40\default.log`.
 3. Побочный эффект Test69: документы ≥ 256 КБ теряют `<script>` целиком (ради −30 % парса).
    Если на каком-то сайте JS был нужен — сказать, понижу порог `drop_scripts`.
 
 ## Очередь задач (порядок предлагаю такой)
 
-1. Test70-video — FFmpeg H.264 (см. п.1 выше)
-2. Test71-webm — минимальный EBML-демукс + libopus (звук из `.webm`)
-3. Test72-bidi — SheenBidi (смешанный RTL/LTR) + ICO через `ico_collection_*` из libnsbmp
+1. Test71-video — FFmpeg H.264 (см. п.1 выше)
+2. Test72-webm — минимальный EBML-демукс + libopus (звук из `.webm`)
+3. Test73-bidi — SheenBidi (смешанный RTL/LTR) + ICO через `ico_collection_*` из libnsbmp
 4. Скорость, остаток — prune невидимых веток DOM, кэш разобранных стилей/DOM,
    отложенная загрузка картинок ниже вьюпорта, `LAYOUT_MARKUP_LIMIT` в `renderer_lexbor.c`
    (48 КБ — из-за него JS «гаснет» на больших страницах)

@@ -12,6 +12,14 @@
 `nghttp2` (HTTP/2), изображения — `libjpeg-turbo`, `libwebp`, `stb`, `PlutoSVG`, `WOFF2`.
 Тесты называются `TestNN-<имя>` и складываются в релизную папку на диске `D:`.
 
+## 0b. Публичное зеркало
+
+Репозиторий на GitHub: **https://github.com/PS3Forever12/trickweb360** (ветка `main`,
+публичный). Там же `release/Test70-cancel-fix/` с готовым XEX и шрифтами.
+Ссылки для нейросетей и способ перезаливки — `docs/ONLINE.md`. В git не входят
+`deps/`, `xenon-libs/`, `xsdk-gcc/`, `toolchain-work/`, `build-release/` — они
+восстанавливаются скриптами из `scripts/`.
+
 ## 1. Окружение
 
 ```text
@@ -66,7 +74,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 6. Если поведение меняешь в кнопках — обязательно добавляй строки в лог (`xsdk_log_write`),
    иначе по логу с консоли невозможно понять, что произошло.
 
-## 4. Текущее состояние (Test67-quickjs018 — это `latest`)
+## 4. Текущее состояние (Test70-cancel-fix — это `latest`)
 
 | тест | что внутри | sha256 |
 |---|---|---|
@@ -75,25 +83,37 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 | Test64-fonts | 5 TTF вместо одного reader.ttf | `433652494811be45…` |
 | Test65-links | `browser_layout_click_target` бьёт по соседним точкам (±6/±12/±20 px); A при промахе НЕ открывает PAGE LINKS (Start = ссылки) | `37b937ed02bf3b87…` |
 | Test66-visual-libs | PlutoSVG+Plutovg вместо nanosvg, WOFF2-декодер + `@font-face`, HarfBuzz для сложного текста, zlib-ng вместо zlib | `39e6d9689d566139…` |
-| **Test67-quickjs018** | + QuickJS-NG 0.11.0 → **0.18.0** | `511e0caed0e31c02…` |
+| Test67-quickjs018 | + QuickJS-NG 0.11.0 → **0.18.0** | `511e0caed0e31c02…` |
 | Test68-a-queue | A во время загрузки не молчит (очередь), B обрывает сетевые запросы layout | `b200179dfdd73116…` |
-| **Test69-speed-images** | `markup_prune.c` (−19…−47 % байт, −17…−24 % парса), кэш глифов (скролл ×1,4–2,4), стек навигации 4 МБ, GIF через libnsgif и BMP через libnsbmp | `63eba5c7bdab2e2d…` |
+| Test69-speed-images | `markup_prune.c` (−19…−47 % байт, −17…−24 % парса), кэш глифов (скролл ×1,4–2,4), стек навигации 4 МБ, GIF через libnsgif и BMP через libnsbmp | `63eba5c7bdab2e2d…` |
+| **Test70-cancel-fix** | отмена вместо очереди A (+ запрет второго потока на тот же `nav`), честный `parse_ms`, `css_deadline` удалён, memguard без потолка 2 МБ | `ae7eee57c6efdc5a…` |
 
 Размер XEX вырос 9,11 МБ → 11,35 МБ (PlutoVG + HarfBuzz + WOFF2). 211 проверенных страниц образа.
 
 ## 5. Как устроены ключевые места
 
 - **Ввод** — `gui-sources/native/console.c`, цикл `while (running)`, обработчик `pressed`:
-  `INPUT_GAMEPAD_A/B/X/Y/START/BACK/DPAD_*`, стики. Важно: вся обработка страницы обёрнута в
-  `!working` (идёт загрузка/парс), а B стоит ДО этого условия; поэтому во время загрузки
-  A недоступна, B доступна (и ставит `nav->cancel`, см. `navigation: cancelled by B`).
+  `INPUT_GAMEPAD_A/B/X/Y/START/BACK/DPAD_*`, стики. Экраны (home/search/media/site)
+  обрабатываются до блока страницы, и A на них не блокируется загрузкой.
+- **Одна навигация за раз (Test70)** — `struct navigation.alive` ставит сам поток
+  (`navigate()` на входе/выходе). submit-блок: если `alive` — отменить
+  (`nav->cancel` + `layout_abort`) и запомнить цель в `pending_url`;
+  `APPLY_PENDING_NAVIGATION()` запускает её, как только поток умер. Очереди в
+  несколько целей нет, и второй поток на тот же `nav` не создаётся (в Test68 это
+  портило `nav->layout`/`nav->image`). Логи: `input: A during load -> cancel, pending url=…`,
+  `input: pending navigation starts url=…`, `input: A on page while loading url=…`.
+- **Метрики перехода** — `site_pending`/`site_started_ms` ставятся в submit-блоке на старте
+  каждой навигации (не в обработчике экрана), поэтому `site: metrics parse_ms=` = реальное
+  время этого перехода; рядом логируется `site: navigation started t=… url=…`.
   `toolbar` (enum `ADDRESS, PREVIOUS, FORWARD, RELOAD, HOME, OPEN_LINKS, NEW_TAB, CLOSE_TAB,
   ZOOM, DIAGNOSTICS, SEARCH_PAGE`) — D-pad ←/→ двигает его только при видимой адресной строке.
 - **Клик по странице** — `page_click_at_last_pointer()` → `browser_layout_click_target()`
   (`layout_litehtml.cpp`): litehtml `on_mouse_over/on_lbutton_down/up`, затем ручной поиск
   `<a href>` / `<img src>` по родительским элементам, затем сетка смещений (Test65).
 - **Парс/графика** — `layout_litehtml.cpp`: `browser_layout_open_viewport()` (дедлайны:
-  `hard_stop` 20 с, `resource_deadline` 8 с, `css_deadline` 5 с + 512 КБ, `page_limit` 2 МБ),
+  `hard_stop` 20 с, `resource_deadline` 8 с (взводится `arm_deadline()` при первом запросе
+  ресурса), лимиты CSS: 6 файлов и 512 КБ — временнóго `css_deadline` больше нет (Test70),
+  `page_limit` — см. memguard ниже,
   стадии логируются как `layout: parse/render/canvas/paint ms=…`.
 - **Очистка разметки** — `markup_prune.c/h` (Test69). Вызывается из `html_preprocess()`
   перед lexbor-парсингом: выкидывает `<script>/<noscript>/<template>`, комментарии,
@@ -147,9 +167,23 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 - Потенциал байтового prune почти выбран (habr 46,8 %, MDN 35,6 %, wiki 23,0 % реально
   вырезано). Дальше: prune невидимых веток DOM, кэш разобранных стилей/DOM между
   переходами, отложенная загрузка картинок ниже вьюпорта.
+- **memguard (Test70)**: `layout_allowed_bytes() = (free − 24 МБ) / LAYOUT_DOM_MULTIPLIER`,
+  `LAYOUT_DOM_MULTIPLIER = 8`, нижняя граница 1 МБ, **потолка нет**. Важно: сравнивается с
+  размером HTML, а не с DOM — при 448 МБ свободно разрешено ~4,6 МБ HTML.
+- **Не решено**: парс gumbo (6–13 с) не прерываем — `nav->cancel` проверяется только после
+  download, перед layout и после layout; отсюда «отмена по B ощущается с задержкой».
 - Хост-инструменты для замеров: `tools/host_count.cpp` (время layout), `tools/host_scroll.*`
   (перерисовка при скролле), `tools/prune_host.c` (байты prune), `tools/host_render.cpp`
   (PNG для визуальной проверки), скрипты `tools/measure-*.sh`.
+
+## 6b. Что чинилось в Test70 (по логу Test69)
+
+| симптом из лога | причина | что сделано |
+|---|---|---|
+| `input: A queued while loading (site)` → 30 с ожидания → `input: queued navigation starts` | очередь + **гонка**: `submit` из поиска запускал второй `start_navigation()` на живой `nav`, два потока писали `nav->layout/image/page` | очереди нет; `nav->alive`; при занятом потоке — cancel + `pending_url`, старт строго после завершения потока |
+| `site: metrics parse_ms=101778` | `site_started_ms` ставился только в обработчике экрана сайтов и переживал отмену/чужие переходы | тайминги в submit-блоке на старте каждой навигации, `elapsed` только при `site_started_ms != 0` |
+| `layout: css budget hit applied=0 bytes=0, rest skipped` (`css=0` на pspx) | `css_deadline = now+5s` в **конструкторе** → истекал до первого `import_css`; плюс `css_skipped` рос и от неудачных загрузок | `css_deadline` удалён; лимиты 6 файлов / 512 КБ; сообщение о бюджете отдельно от `css failed` |
+| `allowed=2009536/2097152` при `free=269…448MB` | `min((free−24МБ)/128, 2МБ)` — guard сравнивает HTML, а не DOM, и всегда упирался в потолок | `LAYOUT_DOM_MULTIPLIER 128→8`, потолок убран, нижняя граница 192 КБ→1 МБ |
 
 ## 7. Открытые задачи (по приоритету)
 
@@ -176,7 +210,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 
 - Краш Wikipedia/AMD на консоли в Test61 так и не воспроизведён с новыми логами; RAM и
   глубина стека исключены хост-замерами (вложенность 27–38, layout падает только по лимиту
-  2 МБ, стек навигации теперь 4 МБ). Нужен повтор на Test69: строки `layout: begin … free=`
+  2 МБ, стек навигации теперь 4 МБ). Нужен повтор на Test70: строки `layout: begin … free=`
   + стадии, либо обрыв лога.
 - Полный цикл gate вживую не проверен: pspx режет TLS/HTTP по IP после краула
   (`UNEXPECTED_EOF_WHILE_READING`, 429). Проверять с консоли по строкам `gate:`.
