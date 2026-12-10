@@ -5,7 +5,8 @@ rel=/mnt/d/1/XB360-WEB-RELEASE/Test70-cancel-fix
 cd "$SRC" || exit 1
 mkdir -p "$rel"
 cp build-release/TrickWeb360.xex "$rel/default.xex"
-cp -f /mnt/d/1/XB360-WEB-RELEASE/Test53b-height/reader.ttf "$rel/" 2>/dev/null || cp gui-sources/assets/reader.ttf "$rel/"
+# тот же reader.ttf, что в Test55…Test69
+cp -f gui-sources/assets/reader.ttf "$rel/"
 cp -f gui-sources/assets/web-bold.ttf gui-sources/assets/web-italic.ttf \
       gui-sources/assets/web-bolditalic.ttf gui-sources/assets/web-mono.ttf "$rel/"
 cd "$rel"

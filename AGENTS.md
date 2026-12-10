@@ -92,7 +92,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 | Test67-quickjs018 | + QuickJS-NG 0.11.0 → **0.18.0** | `511e0caed0e31c02…` |
 | Test68-a-queue | A во время загрузки не молчит (очередь), B обрывает сетевые запросы layout | `b200179dfdd73116…` |
 | Test69-speed-images | `markup_prune.c` (−19…−47 % байт, −17…−24 % парса), кэш глифов (скролл ×1,4–2,4), стек навигации 4 МБ, GIF через libnsgif и BMP через libnsbmp | `63eba5c7bdab2e2d…` |
-| **Test70-cancel-fix** | отмена вместо очереди A (+ запрет второго потока на тот же `nav`), честный `parse_ms`, `css_deadline` удалён, memguard без потолка 2 МБ | `ae7eee57c6efdc5a…` |
+| **Test70-cancel-fix** | отмена вместо очереди A (+ запрет второго потока на тот же `nav`, флаг ставится до `pthread_create`), честный `parse_ms`, `css_deadline` удалён, memguard без потолка 2 МБ | `455c46a1b3a6982b…` |
 
 Размер XEX вырос 9,11 МБ → 11,35 МБ (PlutoVG + HarfBuzz + WOFF2). 211 проверенных страниц образа.
 

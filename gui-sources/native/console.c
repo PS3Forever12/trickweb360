@@ -1340,8 +1340,15 @@ static bool start_navigation(pthread_t *thread, struct navigation *nav)
     if (pthread_attr_init(&attributes) != 0)
         return false;
     /* Test69: 512 КБ на рекурсивный парсер мало; свободной памяти ~400 МБ. */
+    /* Test70: флаг «поток жив» ставится ДО pthread_create — иначе UI успевал
+     * увидеть alive == false между созданием потока и началом его тела и
+     * запускал второй поток на тот же nav.  Если поток не создался, флаг
+     * обязательно снимаем, иначе навигация встанет навсегда. */
+    atomic_store(&nav->alive, true);
     bool started = pthread_attr_setstacksize(&attributes, 4 * 1024 * 1024) == 0 &&
                    pthread_create(thread, &attributes, navigate, nav) == 0;
+    if (!started)
+        atomic_store(&nav->alive, false);
     pthread_attr_destroy(&attributes);
     return started;
 }

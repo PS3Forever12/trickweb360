@@ -6,7 +6,7 @@ GitHub: **https://github.com/PS3Forever12/trickweb360** (коммит `7fdb948c9
 
 ```
 default.xex   11 399 168 байт
-sha256        ae7eee57c6efdc5a374cd08f16740b51141aa82a0ce129aeb4bd06465a74b83d
+sha256        455c46a1b3a6982bed8572bc6caa5420c0a859a15d11d312c6e35c77ca0fe095
 reader.ttf    57f73e11f5199943…  (та же гарнитура, что в Test55…Test69)
 XEX2, PowerPC big-endian, 212 проверенных страниц образа — digests match
 ```
@@ -107,11 +107,19 @@ remote переведён на обычный HTTPS-URL, временные ск
 засветился в переписке — лучше отзови его на GitHub (Settings → Developer settings →
 Personal access tokens → Delete) и дай следующий, когда понадобится push снова.
 
+### 5. Гонка при старте потока (дополнение к фиксу #1)
+
+`nav->alive` ставился внутри тела потока — между `pthread_create()` и началом тела UI
+успевал увидеть `alive == false` и снова запустил второй поток на тот же `nav`. Теперь флаг
+ставится **до** `pthread_create()` в `start_navigation()` и снимается, если поток не создался
+(иначе навигация встала бы навсегда). Бэкап: `console.c.bak-alive-race-131921`.
+
 ## Откат
 
 ```
 console.c.bak-cancel-122406                → фикс #1
 console.c.bak-parsems-122417               → фикс #2
 layout_litehtml.cpp.bak-cssbudget-122417   → фикс #3
+console.c.bak-alive-race-131921             → фикс #5 (alive до pthread_create)
 console.c.bak-memguard-122417              → фикс #4
 ```

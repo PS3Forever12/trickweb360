@@ -5,7 +5,7 @@
 ## Состояние на момент передачи
 
 - Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test70-cancel-fix`
-  (`default.xex` 11 399 168 байт, sha256 `ae7eee57c6efdc5a374cd08f16740b51141aa82a0ce129aeb4bd06465a74b83d`)
+  (`default.xex` 11 399 168 байт, sha256 `455c46a1b3a6982bed8572bc6caa5420c0a859a15d11d312c6e35c77ca0fe095`)
 - Публичное зеркало: https://github.com/PS3Forever12/trickweb360 (`main`, включает
   `release/Test70-cancel-fix/`); ссылки для нейросетей — `docs/ONLINE.md`
 - Цепочка последних сборок: Test65-links → Test66-visual-libs → Test67-quickjs018 →
@@ -40,8 +40,13 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
    до первого `import_css`), остались лимиты 6 файлов / 512 КБ.
 4. `LAYOUT_DOM_MULTIPLIER 128 → 8`, потолок 2 МБ убран, нижняя граница 1 МБ.
 
+Плюс пятая правка: `nav->alive = true` ставится до `pthread_create()` (и снимается при
+неудачном создании) — иначе UI попадал в окно «поток ещё не начался» и запускал второй
+поток на тот же `nav`.
+
 Бэкапы: `console.c.bak-cancel-122406`, `console.c.bak-parsems-122417`,
-`layout_litehtml.cpp.bak-cssbudget-122417`, `console.c.bak-memguard-122417`.
+`layout_litehtml.cpp.bak-cssbudget-122417`, `console.c.bak-memguard-122417`,
+`console.c.bak-alive-race-131921`.
 
 ## Что ждёт ответа пользователя
 
