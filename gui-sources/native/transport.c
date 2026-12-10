@@ -415,7 +415,10 @@ static CURLcode configure_easy(CURL *curl, const char *url, const char *ca_file,
     *headers_out = NULL;
 #define OPTION(key, value) do { \
     status = curl_easy_setopt(curl, key, value); \
-    if (status != CURLE_OK) goto fail; \
+    if (status != CURLE_OK) { \
+        snprintf(details, CURL_ERROR_SIZE, "%s: %s", #key, curl_easy_strerror(status)); \
+        goto fail; \
+    } \
 } while (0)
     OPTION(CURLOPT_ERRORBUFFER, details);
     OPTION(CURLOPT_URL, url);
@@ -442,7 +445,12 @@ static CURLcode configure_easy(CURL *curl, const char *url, const char *ca_file,
         OPTION(CURLOPT_HTTPHEADER, headers);
     if (shared_curl)
         OPTION(CURLOPT_SHARE, shared_curl);
-    OPTION(CURLOPT_COOKIEFILE, "");
+    /* The minimal Xenon curl profile can compile out the cookie engine. */
+    status = curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+    if (status != CURLE_OK && status != CURLE_UNKNOWN_OPTION && status != CURLE_NOT_BUILT_IN) {
+        snprintf(details, CURL_ERROR_SIZE, "CURLOPT_COOKIEFILE: %s", curl_easy_strerror(status));
+        goto fail;
+    }
     OPTION(CURLOPT_WRITEFUNCTION, append_body);
     OPTION(CURLOPT_WRITEDATA, response);
     if (curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_HTTP2)
