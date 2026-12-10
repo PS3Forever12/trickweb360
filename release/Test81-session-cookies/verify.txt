@@ -1,0 +1,3 @@
+XEX2, PowerPC big-endian, Xbox PE, ELF entry 0x827dedb0, 166 verified image pages
+Header, import and image digests match.
+VMX=1631 VSX=0
