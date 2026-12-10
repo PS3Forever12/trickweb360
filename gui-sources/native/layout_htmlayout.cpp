@@ -164,7 +164,7 @@ static float zoom_from_percent()
  * Инкрементальный скролл не должен заново растеризовать один и тот же текст. */
 struct glyph {
     int key_face, key_size, key_cp;
-    int w, h, xoff, yoff, advance;
+    int w, h, xoff, yoff;
     std::vector<unsigned char> coverage;
     unsigned long long stamp;
 };
@@ -461,16 +461,27 @@ struct engine {
         return 0xFFFD;
     }
 
+    float kern(int face, unsigned previous, unsigned current, float size)
+    {
+        if (!previous || face < 0 || !faces[face].ready)
+            return 0.f;
+        return stbtt_GetCodepointKernAdvance(&faces[face].info, previous, current) * scale_for(face, size);
+    }
+
     float measure(const char *text, size_t length, const char *family, float size, const char *weight)
     {
         int face = face_for(family, weight);
         float sum = 0.0f;
+        unsigned previous = 0;
         const char *at = text, *end = text + length;
         while (at < end) {
             unsigned cp = decode_utf8(at, end);
             if (cp == '\n' || cp == '\t')
                 cp = ' ';
-            sum += (cp == ' ') ? advance(face, ' ', size) : advance(face, cp, size);
+            if (cp < 32)
+                continue;
+            sum += kern(face, previous, cp, size) + advance(face, cp, size);
+            previous = cp;
         }
         return sum;
     }
@@ -547,16 +558,10 @@ struct engine {
     }
 
     /* Возвращает индекс картинки или -1. */
-    int load_picture(const std::string &src, const std::string &against, float intrinsic_w, float intrinsic_h)
+    int load_picture(const std::string &src, const std::string &against)
     {
         ++images_requested;
         if (!fetch_image || src.empty() || src.size() >= 1024) {
-            ++images_skipped;
-            return -1;
-        }
-        arm_deadline();
-        if (clock::now() >= resource_deadline || clock::now() >= hard_stop ||
-            pictures.size() >= static_cast<size_t>(picture_limit)) {
             ++images_skipped;
             return -1;
         }
@@ -565,11 +570,21 @@ struct engine {
         for (size_t i = 0; i < pictures.size(); ++i)
             if (pictures[i].url == url)
                 return pictures[i].image.pixels ? static_cast<int>(i) : (pictures[i].failed ? -1 : static_cast<int>(i));
+        arm_deadline();
+        if (clock::now() >= resource_deadline || clock::now() >= hard_stop ||
+            pictures.size() >= static_cast<size_t>(picture_limit)) {
+            ++images_skipped;
+            return -1;
+        }
         size_t bytes = 0;
         char *body = fetch_image(where.c_str(), url.c_str(), &bytes);
         if (!body || !bytes || bytes > picture_byte_limit) {
             std::free(body);
             ++images_failed;
+            picture failed;
+            failed.url = std::move(url);
+            failed.failed = true;
+            pictures.push_back(std::move(failed));
             return -1;
         }
         picture slot;
@@ -592,11 +607,6 @@ struct engine {
             if (pictures.size() < static_cast<size_t>(picture_limit))
                 pictures.push_back(std::move(failed));
             return -1;
-        }
-        if (intrinsic_w > 0.0f && intrinsic_h > 0.0f) {
-            /* авторские размеры из атрибутов — движок сам сделает scale */
-            slot.image.source_width = static_cast<unsigned>(intrinsic_w);
-            slot.image.source_height = static_cast<unsigned>(intrinsic_h);
         }
         pictures.push_back(std::move(slot));
         ++images_decoded;
@@ -760,12 +770,13 @@ struct engine {
             uint32_t state = HL_STATE_NONE;
             if (tag == "a" && !attribute(child, "href").empty())
                 state |= HL_STATE_LINK;
-            if (!attribute(child, "checked").empty() || !attribute(child, "selected").empty())
+            auto has = [el](const char *name) {
+                return lxb_dom_element_has_attribute(el, reinterpret_cast<const lxb_char_t *>(name), std::strlen(name));
+            };
+            if (has("checked") || has("selected"))
                 state |= HL_STATE_CHECKED;
-            if (!attribute(child, "disabled").empty())
+            if (has("disabled"))
                 state |= HL_STATE_DISABLED;
-            if (!attribute(child, "required").empty())
-                state |= 0u;
             hl_node_set_state(n, state);
 
             std::string next_base = css_base;
@@ -792,7 +803,7 @@ struct engine {
                     hl_node_set_intrinsic_size(n, aw > 0 ? aw : 140.0f, ah > 0 ? ah : 24.0f);
                 } else if (!src.empty()) {
                     const clock::time_point image_started = clock::now();
-                    int index = load_picture(src, next_base, aw, ah);
+                    int index = load_picture(src, next_base);
                     const unsigned spent = ms_since(image_started);
                     walk_image_ms += spent;
                     if (spent > 40)
@@ -1097,14 +1108,41 @@ struct engine {
                          std::strstr(overflow, "auto") || std::strstr(overflow, "clip"))) {
             const float px = abs_x - pad[3], py = abs_y - pad[0];
             const float pw = c.width + pad[1] + pad[3], ph = c.height + pad[0] + pad[2];
-            if (!clip || clips_intersect(px, py, pw, ph, clip[0], clip[1], clip[2], clip[3], child_area))
-                child_clip = child_area;
+            if (!clip) {
+                child_area[0] = px;
+                child_area[1] = py;
+                child_area[2] = pw;
+                child_area[3] = ph;
+            } else if (!clips_intersect(px, py, pw, ph, clip[0], clip[1], clip[2], clip[3], child_area)) {
+                return;
+            }
+            child_clip = child_area;
         }
 
         auto it = picture_index.find(n);
         if (it != picture_index.end() && !hidden && it->second >= 0 &&
-            it->second < static_cast<int>(pictures.size()) && pictures[it->second].image.pixels)
-            push_image(it->second, abs_x, abs_y, c.width, c.height, child_clip, next_layer, is_fixed);
+            it->second < static_cast<int>(pictures.size()) && pictures[it->second].image.pixels) {
+            const auto &image = pictures[it->second].image;
+            const char *fit = style(n, "object-fit");
+            float w = c.width, h = c.height;
+            if (fit && strcmp(fit, "fill") && image.width && image.height && w > 0 && h > 0) {
+                const float fit_x = w / image.width, fit_y = h / image.height;
+                float scale = std::min(fit_x, fit_y);
+                if (!strcmp(fit, "cover"))
+                    scale = std::max(fit_x, fit_y);
+                else if (!strcmp(fit, "none"))
+                    scale = 1.f;
+                else if (!strcmp(fit, "scale-down"))
+                    scale = std::min(scale, 1.f);
+                w = image.width * scale;
+                h = image.height * scale;
+            }
+            float image_clip[4] = {abs_x, abs_y, c.width, c.height};
+            if (!child_clip || clips_intersect(abs_x, abs_y, c.width, c.height,
+                                               child_clip[0], child_clip[1], child_clip[2], child_clip[3], image_clip))
+                push_image(it->second, abs_x + (c.width - w) * 0.5f, abs_y + (c.height - h) * 0.5f,
+                           w, h, image_clip, next_layer, is_fixed);
+        }
 
         size_t runs = hl_node_text_run_count(n);
         for (size_t i = 0; i < runs && i < 4096 && !hidden; ++i) {
@@ -1190,7 +1228,6 @@ struct engine {
             if (blank) {
                 blank->w = blank->h = 0;
                 blank->xoff = blank->yoff = 0;
-                blank->advance = static_cast<int>(advance(face, cp, size));
             }
             return blank;
         }
@@ -1198,7 +1235,6 @@ struct engine {
         if (!slot)
             return nullptr;
         slot->w = w; slot->h = h; slot->xoff = x0; slot->yoff = y0;
-        slot->advance = static_cast<int>(advance(face, cp, size));
         stbtt_MakeCodepointBitmapSubpixel(&faces[face].info, slot->coverage.data(), w, h, w,
                                           scale_for(face, size), scale_for(face, size), 0.0f, 0.0f,
                                           static_cast<int>(cp));
@@ -1212,15 +1248,23 @@ struct engine {
             return;
         int ascent_pixels = static_cast<int>(faces[item.face].ascent * scale_for(item.face, size) + 0.5f);
         int baseline = static_cast<int>(item.y) - off + ascent_pixels;
-        int pen_x = static_cast<int>(item.x);
+        float pen_x = item.x;
+        unsigned previous = 0;
         const char *at = item.text.c_str(), *end = at + item.text.size();
         while (at < end) {
             unsigned cp = decode_utf8(at, end);
-            if (cp == ' ') { pen_x += advance(item.face, ' ', size); continue; }
-            if (cp < 32 || cp == 0xFFFD) continue;
+            if (cp == '\n' || cp == '\t')
+                cp = ' ';
+            if (cp < 32)
+                continue;
+            pen_x += kern(item.face, previous, cp, item.size);
+            previous = cp;
+            if (cp == ' ') { pen_x += advance(item.face, cp, item.size); continue; }
             const glyph *g = glyph_for(item.face, cp, size);
-            if (!g) { pen_x += static_cast<int>(size * 0.5f); continue; }
-            int gx = pen_x + g->xoff;
+            int gx = static_cast<int>(std::round(pen_x)) + (g ? g->xoff : 0);
+            pen_x += advance(item.face, cp, item.size);
+            if (!g)
+                continue;
             int gy = baseline + g->yoff;
             for (int row = 0; row < g->h; ++row) {
                 int py = gy + row;
@@ -1239,7 +1283,6 @@ struct engine {
                     dst[px] = blend(dst[px], item.color, alpha);
                 }
             }
-            pen_x += g->advance;
         }
         if (item.underline)
             clip_fill(static_cast<int>(item.x), baseline + 2, static_cast<int>(item.w), 1,

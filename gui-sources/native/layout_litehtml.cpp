@@ -416,6 +416,8 @@ struct browser_layout final : litehtml::document_container {
         browser_image image{};
     };
     picture pictures[128];
+    std::vector<std::string> failed_picture_urls;
+    unsigned image_attempts = 0;
     size_t picture_pixels = 0;
     size_t image_bytes = 0;
     unsigned decoded_image_count = 0;
@@ -737,27 +739,40 @@ struct browser_layout final : litehtml::document_container {
         for (unsigned i = 0; i < image_count; ++i)
             if (pictures[i].url == url)
                 return pictures[i].image.pixels ? i + 1 : 0;
+        if (std::find(failed_picture_urls.begin(), failed_picture_urls.end(), url) != failed_picture_urls.end())
+            return 0;
+        constexpr unsigned attempt_limit = 256;
+        constexpr size_t encoded_limit = 4 * 1024 * 1024;
         constexpr size_t pixel_limit = 4 * 1024 * 1024;
         constexpr size_t byte_limit = 8 * 1024 * 1024;
         if (image_count >= sizeof(pictures) / sizeof(*pictures) || picture_pixels >= pixel_limit ||
-            image_bytes >= byte_limit) {
+            image_bytes >= byte_limit || image_attempts >= attempt_limit) {
             ++image_budget_skipped;
             return 0;
         }
         arm_deadline();
-        if (image_requested > 20 && clock::now() >= resource_deadline) {
+        if (image_attempts >= 20 && clock::now() >= resource_deadline) {
             ++image_deadline_skipped;
             return 0;
         }
         if (clock::now() >= hard_stop)
             return 0;
         size_t bytes = 0;
+        ++image_attempts;
         char *payload = embedded ? decode_data_image(url, &bytes) : fetch_image(origin.c_str(), url.c_str(), &bytes);
         std::unique_ptr<char, decltype(&std::free)> data(payload, std::free);
-        if (!data || !bytes || bytes > 1024 * 1024 || bytes > byte_limit - image_bytes) {
+        if (!data || !bytes) {
+            failed_picture_urls.push_back(std::move(url));
             ++image_fetch_failed;
             return 0;
         }
+        if (bytes > encoded_limit || bytes > byte_limit - image_bytes) {
+            failed_picture_urls.push_back(std::move(url));
+            ++image_budget_skipped;
+            return 0;
+        }
+        // Charge received bytes even when decoding fails.
+        image_bytes += bytes;
         unsigned index = image_count;
         auto& picture = pictures[index];
         picture.url = url;
@@ -766,6 +781,7 @@ struct browser_layout final : litehtml::document_container {
         layout_log("layout: image decode begin bytes=%zu url=%s", bytes, url.c_str());
         if (browser_image_decode_page(data.get(), bytes, &picture.image) != IMAGE_READY) {
             browser_image_release(&picture.image);
+            failed_picture_urls.push_back(std::move(picture.url));
             picture.url.clear();
             ++image_decode_failed;
             return 0;
@@ -773,13 +789,14 @@ struct browser_layout final : litehtml::document_container {
         size_t pixels = static_cast<size_t>(picture.image.width) * picture.image.height;
         if (!pixels || pixels > pixel_limit - picture_pixels) {
             browser_image_release(&picture.image);
+            failed_picture_urls.push_back(std::move(picture.url));
             picture.url.clear();
+            ++image_budget_skipped;
             return 0;
         }
         ++image_count;
         ++decoded_image_count;
         picture_pixels += pixels;
-        image_bytes += bytes;
         return index + 1;
     }
     void get_image_size(litehtml::uint_ptr id, litehtml::size& size) override
