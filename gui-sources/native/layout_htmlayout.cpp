@@ -152,12 +152,12 @@ static bool ensure_fonts()
  * (16 px = 2 мм высоты знаков). Поэтому рисуем в CSS-вьюпорте surface/zoom,
  * а список отрисовки умножаем на zoom: текст растеризуется сразу крупным
  * (не растягивается), картинки — с линейной фильтрацией. */
-static unsigned g_zoom_percent = 150;
+static unsigned g_zoom_percent = 100;   /* Test84: множитель к готовой отрисовке, 100 = как Test82 */
 
 static float zoom_from_percent()
 {
     const float z = static_cast<float>(g_zoom_percent) / 100.0f;
-    return z < 1.0f ? 1.0f : (z > 3.0f ? 3.0f : z);
+    return z < 0.6f ? 0.6f : (z > 3.0f ? 3.0f : z);
 }
 
 /* Растровый кэш глифа: (лицо, размер, код точка) → битмап 8-бит покрытия.
@@ -912,20 +912,20 @@ struct engine {
             if (edge > right && edge < canvas_width * 8.0f)
                 right = edge;
         }
-        const double vp = canvas_width / (zoom > 0.01f ? zoom : 1.0f);
+        const double vp = canvas_width / 1.5f;
         unsigned beyond = 0;
         for (const paint_item &item : items)
             if (!item.fixed && item.x + item.w > vp * 1.02)
                 ++beyond;
         log("layout: fit probe right=%.0f vp=%.0f beyond=%u", right, vp, beyond);
         if (right <= vp * 1.02)
-            return zoom;                        /* влезает при выбранном zoom — не трогаем */
+            return 1.5f * zoom;                        /* влезает при выбранном zoom — не трогаем */
         /* Иначе — сжимаем ВСЮ страницу так, чтобы самое широе место ровно вошло в
          * ширину экрана. right в CSS-пикселях, screen в пикселях поверхности, значит
          * scale = screen / right. zoom остаётся только потолком (не увеличиваем). */
-        double scale = static_cast<double>(canvas_width) / (right > 1.0 ? right : 1.0);
-        if (scale > zoom)
-            scale = zoom;
+        double scale = static_cast<double>(canvas_width) / (right > 1.0 ? right : 1.0) * zoom;
+        if (scale > 1.5 * zoom)
+            scale = 1.5 * zoom;
         if (scale < 0.45)
             scale = 0.45;                       /* дальше нечитаемо: лучше край, чем каша */
         return static_cast<float>(scale);
@@ -949,7 +949,7 @@ struct engine {
             if (!item.fixed && item.y + item.h > content_height)
                 content_height = static_cast<int>(item.y + item.h < 1e7f ? item.y + item.h : 1e7f);
         }
-        log("layout: fit scale=%.3f (zoom=%.3f, items=%zu)", scale, zoom, items.size());
+        log("layout: fit scale=%.3f (user=%.3f, items=%zu)", scale, zoom, items.size());
     }
 
     float display_scale = 1.0f;                 /* фактический CSS px → пиксели поверхности */
@@ -1530,7 +1530,7 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         e->base = url ? url : "";
         e->zoom = zoom_from_percent();
         /* Вектор растеризуем сразу под конечный размер экрана. */
-        browser_image_set_svg_scale(e->zoom);
+        browser_image_set_svg_scale(1.5f * e->zoom);
 
         /* Шрифты — один раз на процесс (см. font_set выше). */
         if (!ensure_fonts()) {
@@ -1572,8 +1572,9 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         const clock::time_point layout_started = clock::now();
         /* Движок думает в CSS-пикселях вьюпорта: surface / zoom. Список отрисовки
          * потом умножается на zoom — так текст остаётся чётким, а не растянутым. */
-        const float vp_w = static_cast<float>(e->canvas_width) / e->zoom;
-        const float vp_h = static_cast<float>(e->canvas_height) / e->zoom;
+        const float LAYOUT_ZOOM = 1.5f;   /* ширина вьюпорта фиксирована (как в Test82): масштаб страницы НЕ меняет раскладку, только размер отрисованного */
+        const float vp_w = static_cast<float>(e->canvas_width) / LAYOUT_ZOOM;
+        const float vp_h = static_cast<float>(e->canvas_height) / LAYOUT_ZOOM;
         hl_document_layout(e->doc, vp_w, vp_h, &metrics);
         hl_document_apply_overflow_clipping(e->doc);
         const unsigned layout_ms = ms_since(layout_started);
