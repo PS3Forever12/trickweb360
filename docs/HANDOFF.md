@@ -1,0 +1,80 @@
+# HANDOFF — что未完待续 прямо сейчас
+
+См. `AGENTS.md` рядом (полный контекст проекта). Этот файл — «что делать в первые 10 минут».
+
+## Состояние на момент передачи
+
+- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test69-speed-images`
+  (`default.xex` 11 399 168 байт, sha256 `63eba5c7bdab2e2d8aa75073357cc53f5f653ebafe743adefb79a3e884aaff68`)
+- Цепочка последних сборок: Test65-links → Test66-visual-libs → Test67-quickjs018 →
+  Test68-a-queue → **Test69-speed-images** (все лежат в `/mnt/d/1/XB360-WEB-RELEASE/`, отчёты в `docs/reports/`)
+- Артефакт сборки: `build-release/TrickWeb360.xex` (тот же, что в релизе)
+- Все vendored-исходники уже внутри репозитория: `deps/{plutosvg,plutovg,woff2,zlib-ng,opus,sheenbidi,harfbuzz,libnsgif,libnsbmp}`
+  (без `.git`), кросс-собранные `.a` — в `xenon-libs/{zlib-ng,opus,sheenbidi,harfbuzz,media}`
+- `CMakeLists.txt` (gui-sources/native) знает все новые блоки: `PLUTOSVG_DIR/PLUTOVG_DIR`,
+  `WOFF2_DIR`, `HARFBUZZ_DIR`, `SHEENBIDI_DIR`, `OPUS_DIR`, `LIBNSGIF_DIR/LIBNSBMP_DIR` —
+  каждый под `if(EXISTS …)`, поэтому без них сборка остаётся прежней.
+- Путь `/root/libsrc` больше НЕ участвует в сборке (проверено: `strings` ELF не содержит `/root/libsrc`).
+
+## Первая проверка после подключения
+
+```bash
+cd /root/xb360-web-src/XB360-WEB-SRC
+bash scripts/configure-release.sh 2>&1 | tail -5
+cmake --build build-release --target TrickWeb360 --parallel 4
+python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/TrickWeb360
+```
+
+Если конфигурирование падает на `Missing Test40 release input` — не хватает переменных из
+`scripts/deps.tsv` / `scripts/build-deps.sh` / `scripts/build-vendor-libs.sh` (запустить их).
+
+## Что ждёт ответа пользователя
+
+1. Можно ли трогать `video_mp4.c` ради FFmpeg H.264 (High profile). Библиотека уже собрана —
+   нужен только код-обвязка (`avcodec_send_packet`/`receive_frame` → `struct yuv_storage`).
+2. Результат теста Test69 на консоли: строки `html: pruned bytes=…`, новые значения
+   `layout: parse ms=`, плавность скролла, `input: A queued while loading …` и
+   `navigation: cancelled by B …`. Лог: `E:\XB360-WEB-Test40\default.log`.
+3. Побочный эффект Test69: документы ≥ 256 КБ теряют `<script>` целиком (ради −30 % парса).
+   Если на каком-то сайте JS был нужен — сказать, понижу порог `drop_scripts`.
+
+## Очередь задач (порядок предлагаю такой)
+
+1. Test70-video — FFmpeg H.264 (см. п.1 выше)
+2. Test71-webm — минимальный EBML-демукс + libopus (звук из `.webm`)
+3. Test72-bidi — SheenBidi (смешанный RTL/LTR) + ICO через `ico_collection_*` из libnsbmp
+4. Скорость, остаток — prune невидимых веток DOM, кэш разобранных стилей/DOM,
+   отложенная загрузка картинок ниже вьюпорта, `LAYOUT_MARKUP_LIMIT` в `renderer_lexbor.c`
+   (48 КБ — из-за него JS «гаснет» на больших страницах)
+
+## Что появилось в Test68/Test69
+
+- `gui-sources/native/markup_prune.c` + `.h` (Test69) — очистка разметки до парсинга:
+  `<script>/<noscript>/<template>`, комментарии, `on*`/`aria-*`/ненужные `data-*`,
+  схлопывание пробелов. Пороги: чистка ≥ 64 КБ, скрипты ≥ 256 КБ.
+  Замеры на x86: MDN 220→168 мс, habr 88→71 мс, wiki 495→412 мс; PNG до и после — идентичны.
+- `layout_litehtml.cpp` (Test69) — `struct glyph_cache` (8192 слота, арена 3 МБ, ключ
+  гарнитура/размер/кодовая точка) и поле `size` в `struct font`; перерисовка при скролле
+  быстрее в 1,4–2,4 раза (MDN 45→19 мс на 30 шагов).
+- `console.c` (Test68/69) — стек воркера навигации 4 МБ вместо 512 КБ; `layout_abort`
+  (B обрывает сетевые запросы layout'а); `queued_url` + `APPLY_QUEUED_NAVIGATION()`
+  (A во время загрузки не молчит, а становится в очередь); статус-строка
+  `Loading: … (B cancels, A queues)` на non-browser экранах.
+- `image_decode.c` (Test69) — `decode_animated_gif_netsurf()` на libnsgif (disposal
+  method + прозрачность + задержки, stb остался запасным) и `decode_bmp()` на libnsbmp
+  (BMP раньше вообще не декодировались); для их `uint32`-пикселей добавлен
+  `resample_argb32()`. Хост-проверка: `tools/host_images.c` (motion.gif → 4 кадра/640 мс,
+  16x16 BMP → OK, jpeg/webp/svg не сломались).
+- Инструменты в `tools/`: `host_scroll.cpp` (перерисовка при скролле), `host_render.cpp`
+  (PNG-проверка), `prune_host.c`, `measure-glyphcache.sh`, `measure-prune-gain.sh`,
+  `run-prune-host.sh`, `package69.sh`.
+
+## Правила, которые нельзя терять
+
+- Один фикс — один бэкап `file.bak-<tag>-<HHMMSS>`; правки точечные, не перезапись файла.
+- Список «не трогать»: `video_mp4.c`, `audio_wav.c`, `video_range.c`, `deps/h264bsd`,
+  performance HUD, `renderer_lexbor.c`, `browser_image_init`.
+- После сборки обязательно `scripts/verify-xb360.py` и переключение `latest`.
+- Отчёт `отчёт_TestNN-<name>.md` в `C:\Users\PS3Forever\Documents\Проект по умолчанию\`.
+- Любое изменение ввода/рендера сопровождается строками `xsdk_log_write` — иначе по логу с
+  консоли нельзя понять, что произошло.

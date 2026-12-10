@@ -1,0 +1,197 @@
+# TrickWeb360 — AGENTS.md (контекст для агента/Codex)
+
+Этот файл — точка входа. Если ты (Codex/OpenCode/Claude) подключаешься к проекту впервые,
+читай его целиком, потом `docs/HANDOFF.md` и свежие отчёты в
+`C:\Users\PS3Forever\Documents\Проект по умолчанию\` (Windows) / `/mnt/c/Users/PS3Forever/Documents/Проект по умолчанию/` (WSL).
+
+## 0. Что это
+
+`TrickWeb360` — браузер для оригинального Xbox 360 (PowerPC Xenon, XEX2), собранный поверх
+`xsdk` (https://github.com/xenosworks/xsdk). Рендер сайтов — `litehtml` + `gumbo` в
+собственном software-canvas (без GPU-шрифтов), сеть — `curl-xenon` + `mbedtls-xenon` +
+`nghttp2` (HTTP/2), изображения — `libjpeg-turbo`, `libwebp`, `stb`, `PlutoSVG`, `WOFF2`.
+Тесты называются `TestNN-<имя>` и складываются в релизную папку на диске `D:`.
+
+## 1. Окружение
+
+```text
+Репозиторий (WSL):      /root/xb360-web-src/XB360-WEB-SRC
+Исходники приложения:   gui-sources/native/          (console.c, layout_litehtml.cpp, image_decode.c, transport.c …)
+Сборка:                 build-release/               (Ninja, XB360_RELEASE=ON)
+Тулчейн:                xsdk-gcc/  (powerpc-xsdk-elf-gcc 15.3.0, есть g++/C++17)
+Внешние библиотеки:     deps/        (исходники, см. scripts/deps.tsv)
+                        xenon-libs/  (уже cross-собранные .a: zlib, zlib-ng, brotli, nghttp2,
+                                       litehtml, media/ffmpeg, opus, sheenbidi, harfbuzz)
+Релизы (Xbox):          /mnt/d/1/XB360-WEB-RELEASE/TestNN-<name>/{default.xex,default.xex.sha256,*.ttf}
+                        /mnt/d/1/XB360-WEB-RELEASE/latest → текущий тест
+Лог с консоли:          E:\XB360-WEB-Test40\default.log   (пишется на флешку рядом с .xex)
+Отчёты (Windows):       C:\Users\PS3Forever\Documents\Проект по умолчанию\отчёт_TestNN-*.md
+```
+
+Запуск команд из Windows идёт через WSL: `wsl.exe -d Ubuntu -u root -- bash -lc "…"`.
+Важно: в PowerShell `$(…)`, `<'heredoc'>` и двойные кавычки ломаются — пиши скрипт в файл
+(`write`) и запускай `tr -d '\r' < /root/script.sh > /root/run.sh && bash /root/run.sh`.
+
+## 2. Как собрать и проверить
+
+```bash
+cd /root/xb360-web-src/XB360-WEB-SRC
+bash scripts/configure-release.sh                 # полный конфигурирующий вызов (все -D)
+cmake --build build-release --target TrickWeb360 --parallel 4
+grep -nE 'error:|undefined reference|FAILED' /path/to/build.log
+python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/TrickWeb360
+```
+
+Строка `xenia_scan: N instructions Xenia skips` — НЕ ошибка сборки (это про эмулятор).
+Релиз: скопировать `build-release/TrickWeb360.xex` → `<release>/default.xex`, положить рядом
+`reader.ttf web-bold.ttf web-italic.ttf web-bolditalic.ttf web-mono.ttf` (из
+`gui-sources/assets/`), `sha256sum default.xex > default.xex.sha256`, переключить
+`ln -sfn TestNN-<name> /mnt/d/1/XB360-WEB-RELEASE/latest`. Образцы: `tools/package-test6[2-7].sh`.
+
+Хост-тесты (x86, быстро проверить парсер/шрифты до сборки на консоль):
+`tools/host_count.cpp`, `tools/host_stages.cpp`, `tools/host_png.cpp` линкуются с
+`litehtml-host/liblitehtml.a` + `libgumbo.a` + `layout_host.o` (см. `tools/run-fonts-test.sh`).
+Шрифты для хоста лежат в `/root/game:/` (в браузере путь `game:/…ttf`).
+
+## 3. Правила работы (соблюдай обязательно)
+
+1. **Один фикс — один бэкап.** Перед правкой файла: `cp file.c file.c.bak-<tag>-<HHMMSS>`.
+   Правки делай точечными (diff), а не перезаписью файла; в python-патче проверяй
+   `count(old) == 1` и падай иначе.
+2. **Не трогать без прямого запроса:** `video_mp4.c`, `audio_wav.c`, `video_range.c`,
+   `deps/h264bsd/*`, performance HUD, `renderer_lexbor.c` (парсер DDG), `browser_image_init`.
+3. **Big-endian**: цвета `0xAARRGGBB`, `reader.ttf` (не ` DejaVuSans.ttf`), `h264_output=planar`.
+4. После сборки — `verify-xb360.py`, и только потом говорить «готово».
+5. Отчёт по каждому тесту — markdown в папке «Проект по умолчанию» + путь к релизу и sha256.
+6. Если поведение меняешь в кнопках — обязательно добавляй строки в лог (`xsdk_log_write`),
+   иначе по логу с консоли невозможно понять, что произошло.
+
+## 4. Текущее состояние (Test67-quickjs018 — это `latest`)
+
+| тест | что внутри | sha256 |
+|---|---|---|
+| Test62-css-budget | бюджет CSS 5 с / 512 КБ, стадии `layout: parse/render/canvas/paint` | `a442c913e33c1fde…` |
+| Test63-abutton | кнопка A перестала «молчать», `Y` = меню, `B` отменяет загрузку | `bbd9677265951650…` |
+| Test64-fonts | 5 TTF вместо одного reader.ttf | `433652494811be45…` |
+| Test65-links | `browser_layout_click_target` бьёт по соседним точкам (±6/±12/±20 px); A при промахе НЕ открывает PAGE LINKS (Start = ссылки) | `37b937ed02bf3b87…` |
+| Test66-visual-libs | PlutoSVG+Plutovg вместо nanosvg, WOFF2-декодер + `@font-face`, HarfBuzz для сложного текста, zlib-ng вместо zlib | `39e6d9689d566139…` |
+| **Test67-quickjs018** | + QuickJS-NG 0.11.0 → **0.18.0** | `511e0caed0e31c02…` |
+| Test68-a-queue | A во время загрузки не молчит (очередь), B обрывает сетевые запросы layout | `b200179dfdd73116…` |
+| **Test69-speed-images** | `markup_prune.c` (−19…−47 % байт, −17…−24 % парса), кэш глифов (скролл ×1,4–2,4), стек навигации 4 МБ, GIF через libnsgif и BMP через libnsbmp | `63eba5c7bdab2e2d…` |
+
+Размер XEX вырос 9,11 МБ → 11,35 МБ (PlutoVG + HarfBuzz + WOFF2). 211 проверенных страниц образа.
+
+## 5. Как устроены ключевые места
+
+- **Ввод** — `gui-sources/native/console.c`, цикл `while (running)`, обработчик `pressed`:
+  `INPUT_GAMEPAD_A/B/X/Y/START/BACK/DPAD_*`, стики. Важно: вся обработка страницы обёрнута в
+  `!working` (идёт загрузка/парс), а B стоит ДО этого условия; поэтому во время загрузки
+  A недоступна, B доступна (и ставит `nav->cancel`, см. `navigation: cancelled by B`).
+  `toolbar` (enum `ADDRESS, PREVIOUS, FORWARD, RELOAD, HOME, OPEN_LINKS, NEW_TAB, CLOSE_TAB,
+  ZOOM, DIAGNOSTICS, SEARCH_PAGE`) — D-pad ←/→ двигает его только при видимой адресной строке.
+- **Клик по странице** — `page_click_at_last_pointer()` → `browser_layout_click_target()`
+  (`layout_litehtml.cpp`): litehtml `on_mouse_over/on_lbutton_down/up`, затем ручной поиск
+  `<a href>` / `<img src>` по родительским элементам, затем сетка смещений (Test65).
+- **Парс/графика** — `layout_litehtml.cpp`: `browser_layout_open_viewport()` (дедлайны:
+  `hard_stop` 20 с, `resource_deadline` 8 с, `css_deadline` 5 с + 512 КБ, `page_limit` 2 МБ),
+  стадии логируются как `layout: parse/render/canvas/paint ms=…`.
+- **Очистка разметки** — `markup_prune.c/h` (Test69). Вызывается из `html_preprocess()`
+  перед lexbor-парсингом: выкидывает `<script>/<noscript>/<template>`, комментарии,
+  `on*`/`aria-*`/ненужные `data-*` и пустые пробелы. Пороги: чистка ≥ 64 КБ,
+  вырезание скриптов ≥ 256 КБ (малые страницы сохраняют JS). Внутри
+  `pre/textarea/style/code/kbd/samp` ничего не меняется. В логе: `html: pruned bytes=…`.
+- **Кэш глифов** — `struct glyph_cache` в `layout_litehtml.cpp` (8192 слотов, арена 3 МБ,
+  сброс при переполнении), ключ = (гарнитура, размер, кодовая точка). Используется в
+  `draw_text()`; при промахе кэша — обычный `stbtt_MakeCodepointBitmap`.
+- **Отмена загрузки** — `nav->cancel` + `layout_abort` (файловый static в `console.c`):
+  B ставит оба флага, `load_layout_style`/`load_layout_image` начинают возвращать NULL,
+  а `navigate()` проверяет флаг после download, перед layout и после layout.
+  Парс gumbo прервать нельзя — поэтому A во время `working` не молчит, а складывает
+  выбор в `queued_url` (`APPLY_QUEUED_NAVIGATION()` в начале цикла).
+- **Изображения** — `image_decode.c`: JPEG через libjpeg-turbo (со scale-on-load
+  1/2, 1/4, 1/8), WebP через libwebp(+demux), SVG через **PlutoSVG/PlutoVG**,
+  GIF через **libnsgif** (disposal method, прозрачность, задержки; старый stb-путь
+  остался запасным), BMP через **libnsbmp** (`decode_image` раньше BMP не пропускал
+  вовсе). Обе NetSurf-библиотеки отдают `uint32`-пиксели → для них отдельный
+  `resample_argb32()`, потому что `resample_argb()` читает байты RGBA.
+- **Шрифты** — `struct typeface` (stb_truetype), массив `faces[TYPEFACE_COUNT]`
+  (regular/bold/italic/bold-italic/mono из `game:/…ttf`) + `web_faces[4]` для `@font-face`
+  (woff2 → TTF). Выбор — `face_for()`: сначала гарнитуры сайта, потом weight/style, потом mono
+  по имени family. HarfBuzz подключён точечно: `complex_text()` детектит
+  Arabic/Hebrew/Indic/Thai/Khmer/Myanmar, для них `shape_text()` + `stbtt_MakeGlyphBitmap`;
+  латиница/кириллица идут старым путём (скорость скролла не упала).
+- **Сеть** — `transport.c`: in-memory RAM-кэш (160 слотов), cookies через `CURLOPT_COOKIEFILE ""`,
+  HTTP/2 через nghttp2, gzip/brotli через curl.
+- **Обход anti-bot (pspx)** — `gate.c` + `transport_gate_solve()`: `POST /_gate_init` → JSON
+  `{token, ts}` → PoW `sha256(token ":" nonce)` с 4 нулями в hex → пауза ≥5 с →
+  `POST /_gate_challenge` → перезапрос. В логе строки начинаются с `gate:`.
+- **Поиск** — цепочка `html.duckduckgo.com/html` → `lite.duckduckgo.com/lite` →
+  `www.bing.com/search` (см. `search_screen.c`, строки `search: provider=…`).
+- **JS** — `page_script.c` (QuickJS-NG 0.18). API намеренно крошечный:
+  `__text/__setText/__hidden/__setHidden/__class/__setClass/__nodeId/__has`. `navigator`,
+  `setTimeout`, `XMLHttpRequest`, `location`, `window` — нет. Поэтому сайты, требующие JS,
+  не работают (плашка `JS bot check: content may be missing`).
+  С Test69 важно: для документов ≥ 256 КБ `markup_prune` выкидывает `<script>` целиком —
+  на больших страницах JS не исполняется вовсе (ради −30 % времени парса). Если сайт
+  начал вести себя иначе из-за этого — порог в `html_preprocess()` (`drop_scripts`).
+
+## 6. Что известно про производительность (замеры на консоли + хосте)
+
+- `layout: parse` — главная стоимость. Wikipedia `Xbox_360` (1,12 МБ HTML): parse 11 758 мс
+  против 384–520 мс на x86, то есть ×22…×30. `render+canvas+paint` — всего ~1,5 с.
+- Test69 убрал часть этого: `markup_prune` даёт −19…−47 % байт и −17…−24 % времени парса
+  (x86: MDN 220→168 мс, habr 88→71 мс, wiki 495→412 мс), кэш глифов ускоряет перерисовку
+  при скролле в 1,4–2,4 раза (MDN 45→19 мс за 30 шагов). Стек потока навигации поднят до 4 МБ.
+- Память не проблема: `free=338…450MB`, guard (`layout_allowed_bytes`) всегда упирается в
+  потолок `allowed=2097152`, то есть ограничения фактически не срабатывали.
+- Потенциал байтового prune почти выбран (habr 46,8 %, MDN 35,6 %, wiki 23,0 % реально
+  вырезано). Дальше: prune невидимых веток DOM, кэш разобранных стилей/DOM между
+  переходами, отложенная загрузка картинок ниже вьюпорта.
+- Хост-инструменты для замеров: `tools/host_count.cpp` (время layout), `tools/host_scroll.*`
+  (перерисовка при скролле), `tools/prune_host.c` (байты prune), `tools/host_render.cpp`
+  (PNG для визуальной проверки), скрипты `tools/measure-*.sh`.
+
+## 7. Открытые задачи (по приоритету)
+
+1. **FFmpeg H.264 вместо h264bsd** (High profile). `libavcodec.a` уже пересобран с
+   `--enable-decoder=h264` (аргументы в `scripts/build-vendor-libs.sh`). Нужна правка
+   `video_mp4.c` (замена `h264bsdInit/Decode/NextOutputPicture/PicWidth/CroppingParams/
+   VideoRange/MatrixCoefficients` на `avcodec_send_packet/receive_frame` + YUV420 →
+   `struct yuv_storage`). **Требует явного согласия пользователя** — файл в списке «не трогать».
+2. **WebM + Opus**: свой минимальный EBML-демукс (Header/Info/Tracks/Cluster/SimpleBlock) +
+   `opus_decode` в int16. `libopus.a` собран (fixed-point), в `CMakeLists.txt` блок `OPUS_DIR` есть.
+3. **ICO** через `ico_collection_*` из libnsbmp (GIF/BMP уже сделаны в Test69; ICO пока не
+   распознаётся — `decode_image` пропускает только png/jpeg/gif/bmp).
+4. **SheenBidi** для смешанного RTL/LTR в `layout_litehtml.cpp` (HarfBuzz решает порядок
+   только внутри одного сегмента).
+5. **Скорость, остаток**: prune невидимых веток DOM, кэш разобранных стилей/DOM между
+   переходами, отложенная загрузка картинок ниже вьюпорта, `LAYOUT_MARKUP_LIMIT`
+   в `renderer_lexbor.c` (48 КБ — из-за него JS «гаснет» на больших страницах).
+6. **POST-формы vBulletin** (`md5hash`, поиск `do=process`): `collect_form` собирает только GET.
+7. **Побочный эффект Test69**: документы ≥ 256 КБ теряют `<script>` целиком (ради −30 % парса).
+   Если пользователь сообщит о сломанном JS на конкретном сайте — понизить порог
+   `drop_scripts` в `html_preprocess()` или выключить вырезание выборочно.
+
+## 8. Что НЕ решено / гипотезы
+
+- Краш Wikipedia/AMD на консоли в Test61 так и не воспроизведён с новыми логами; RAM и
+  глубина стека исключены хост-замерами (вложенность 27–38, layout падает только по лимиту
+  2 МБ, стек навигации теперь 4 МБ). Нужен повтор на Test69: строки `layout: begin … free=`
+  + стадии, либо обрыв лога.
+- Полный цикл gate вживую не проверен: pspx режет TLS/HTTP по IP после краула
+  (`UNEXPECTED_EOF_WHILE_READING`, 429). Проверять с консоли по строкам `gate:`.
+- `Test57-perf-cache` — сборка параллельной сессии, в цепочку TestNN не входит.
+
+## 9. Инструменты (лежат в репозитории, `tools/`)
+
+```text
+tools/package-test6[2-7].sh                 — упаковка релизов (копир+sha256+latest+verify)
+tools/host_count.cpp host_stages.cpp host_png.cpp — хост-замеры парсера/шрифтов (x86)
+tools/run-fonts-test.sh stack-test.sh       — сборка и запуск хост-тестов, проверка стека
+tools/measure-prune.py                      — потенциал prune DOM
+tools/{abutton,linkhit,webfont,plutosvg,harfbuzz}-patch.py — образцы точечных python-патчей
+tools/fetch-libs.sh fetch2.sh fetch3.sh fetch-netsurf.sh    — как скачивались vendored-библиотеки
+```
+
+Хост-тесты читают шрифты из `game:/…ttf`; на x86 это каталог `/root/game:/` (копии
+`gui-sources/assets/*.ttf`).

@@ -1,0 +1,20 @@
+# Каталоги, которые восстанавливаются скриптами:
+# scripts/fetch-deps.sh, scripts/build-deps.sh, scripts/build-vendor-libs.sh,
+# тулчейн (xsdk-gcc + toolchain-work) собираются tools/toolchain
+xsdk-gcc/
+toolchain-work/
+deps/
+xenon-libs/
+build-release/
+build-*/
+bin/
+
+# временные бэкапы правок
+*.bak-*
+
+# локальные логи и промежуточные объекты
+default.log
+*.o
+*.obj
+*.a
+*.pdb

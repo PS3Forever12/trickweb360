@@ -1,0 +1,52 @@
+#ifndef IE360_TRANSPORT_H
+#define IE360_TRANSPORT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdatomic.h>
+#include <stdio.h>
+
+struct page {
+    long status;
+    long http_version;
+    size_t size;
+    char *body;
+    FILE *video_file;
+    char video_path[64];
+    char media_type[64];
+    char effective_url[512];
+    char content_encoding[32];
+};
+
+int transport_start(void);
+void transport_stop(void);
+int fetch_page(const char *url, const char *ca_file, struct page *page, char *error, size_t error_size);
+int fetch_browser_page(char *url, size_t url_capacity, bool try_www, const char *ca_file,
+                       struct page *page, char *error, size_t error_size, atomic_size_t *downloaded);
+int fetch_ca_bundle(const char *bootstrap_ca, struct page *page, char *error, size_t error_size);
+int normalize_page_url(const char *input, char *url, size_t length);
+int resolve_page_link(const char *base, const char *href, char *url, size_t length);
+struct browser_form;
+int browser_form_url(const char *document, const char *base, const struct browser_form *form,
+                     const char *value, char *url, size_t capacity);
+char *fetch_stylesheet(const char *document, const char *href, const char *ca_file, size_t *size);
+char *fetch_script(const char *document, const char *href, const char *ca_file, size_t *size);
+char *fetch_layout_image(const char *document, const char *href, const char *ca_file, size_t *size);
+void transport_prefetch(const char *document, const char *ca_file, const char *const *urls, unsigned count);
+void transport_cache_report(unsigned *hits, unsigned *misses, unsigned *entries, size_t *bytes);
+void transport_cache_reset_page(void);
+unsigned transport_blocked_count(void);
+int transport_gate_solve(const char *url, const char *ca_file, char *error, size_t error_size);
+void transport_prefetch_report(unsigned *stored, unsigned *incomplete,
+                               unsigned *http_bad, unsigned *body_bad);
+#ifdef XB360_VIDEO
+bool browser_video_cache_open(struct page *page);
+#endif
+void free_page(struct page *page);
+
+#endif
+
+
+
+
+

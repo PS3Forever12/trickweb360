@@ -1,0 +1,472 @@
+#include "page_script.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+#include "quickjs.h"
+#include <lexbor/css/css.h>
+#include <lexbor/selectors/selectors.h>
+#include <lexbor/dom/interfaces/character_data.h>
+#include <lexbor/dom/interfaces/element.h>
+
+enum {
+    HEAP_LIMIT = 2 * 1024 * 1024, SOURCE_LIMIT = 64 * 1024, SCRIPT_LIMIT = 16,
+    EXTERNAL_LIMIT = 2, DOM_CALL_LIMIT = 256, JOB_LIMIT = 64, STACK_LIMIT = 96 * 1024, TIME_LIMIT_MS = 250
+};
+
+struct script_run {
+    lxb_dom_document_t *document;
+    size_t allocated;
+    uint64_t deadline;
+    unsigned dom_calls;
+    unsigned interrupt_checks;
+    JSRuntime *runtime;
+    JSContext *context;
+    JSValue dispatch;
+    bool changed;
+};
+
+union allocation {
+    size_t size;
+    max_align_t alignment;
+};
+
+static void *resize(void *opaque, void *memory, size_t size)
+{
+    struct script_run *run = opaque;
+    union allocation *old = memory ? (union allocation *)memory - 1 : NULL;
+    size_t previous = old ? old->size + sizeof(*old) : 0;
+    if (!size) {
+        free(old);
+        run->allocated -= previous;
+        return NULL;
+    }
+    size_t remaining = HEAP_LIMIT - (run->allocated - previous);
+    if (remaining < sizeof(*old) || size > remaining - sizeof(*old))
+        return NULL;
+    union allocation *block = realloc(old, sizeof(*block) + size);
+    if (!block)
+        return NULL;
+    block->size = size;
+    run->allocated = run->allocated - previous + sizeof(*block) + size;
+    return block + 1;
+}
+
+static void *allocate(void *opaque, size_t size)
+{
+    return resize(opaque, NULL, size);
+}
+
+static void *allocate_zero(void *opaque, size_t count, size_t size)
+{
+    if (size && count > HEAP_LIMIT / size)
+        return NULL;
+    void *result = allocate(opaque, count * size);
+    if (result)
+        memset(result, 0, count * size);
+    return result;
+}
+
+static void release(void *opaque, void *memory)
+{
+    resize(opaque, memory, 0);
+}
+
+static size_t allocation_size(const void *memory)
+{
+    return memory ? ((const union allocation *)memory)[-1].size : 0;
+}
+
+static uint64_t now_ms(void)
+{
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0)
+        return 0;
+    return (uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000;
+}
+
+/* QuickJS-NG 0.18: обработчик прерываний получает JSContext, а не JSRuntime. */
+static int interrupt(JSContext *context, void *opaque)
+{
+    (void)context;
+    struct script_run *run = opaque;
+    return ++run->interrupt_checks > 512 || now_ms() >= run->deadline;
+}
+
+static lxb_status_t first_match(lxb_dom_node_t *node, lxb_css_selector_specificity_t specificity, void *context)
+{
+    (void)specificity;
+    *(lxb_dom_element_t **)context = lxb_dom_interface_element(node);
+    return LXB_STATUS_STOP;
+}
+
+static lxb_dom_element_t *lookup(struct script_run *run, const char *name, size_t size, bool selector)
+{
+    lxb_dom_element_t *root = lxb_dom_document_element(run->document);
+    if (!root || !size || size > 96 || memchr(name, 0, size))
+        return NULL;
+    if (!selector)
+        return lxb_dom_element_by_id(root, (const lxb_char_t *)name, size);
+    if (memchr(name, '(', size))
+        return NULL;
+
+    lxb_dom_element_t *match = NULL;
+    lxb_css_memory_t *memory = lxb_css_memory_create();
+    lxb_css_parser_t *parser = lxb_css_parser_create();
+    lxb_selectors_t *selectors = lxb_selectors_create();
+    if (memory && parser && selectors && lxb_css_memory_init(memory, 32) == LXB_STATUS_OK &&
+        lxb_css_parser_init(parser, NULL) == LXB_STATUS_OK &&
+        lxb_selectors_init(selectors) == LXB_STATUS_OK) {
+        lxb_css_parser_memory_set(parser, memory);
+        lxb_css_selector_list_t *list = lxb_css_selectors_parse(parser, (const lxb_char_t *)name, size);
+        if (list)
+            lxb_selectors_find(selectors, lxb_dom_interface_node(run->document), list, first_match, &match);
+    }
+    if (selectors)
+        lxb_selectors_destroy(selectors, true);
+    if (parser)
+        lxb_css_parser_destroy(parser, true);
+    if (memory)
+        lxb_css_memory_destroy(memory, true);
+    return match;
+}
+
+enum dom_operation { DOM_EXISTS, DOM_TEXT, DOM_SET_TEXT, DOM_HIDDEN, DOM_SET_HIDDEN,
+                     DOM_CLASS, DOM_SET_CLASS, DOM_NODE_ID };
+
+static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int operation)
+{
+    (void)self;
+    struct script_run *run = JS_GetContextOpaque(ctx);
+    if (argc < 2)
+        return JS_UNDEFINED;
+    if (!run->dom_calls)
+        return JS_ThrowRangeError(ctx, "DOM call budget exceeded");
+    --run->dom_calls;
+
+    size_t size;
+    const char *name = JS_ToCStringLen(ctx, &size, argv[0]);
+    if (!name)
+        return JS_EXCEPTION;
+    lxb_dom_element_t *element = lookup(run, name, size, JS_ToBool(ctx, argv[1]));
+    JS_FreeCString(ctx, name);
+    if (operation == DOM_EXISTS)
+        return JS_NewBool(ctx, element != NULL);
+    if (!element)
+        return JS_UNDEFINED;
+    lxb_dom_node_t *node = lxb_dom_interface_node(element);
+    if (operation == DOM_NODE_ID) {
+        size_t length = 0;
+        const lxb_char_t *id = lxb_dom_element_get_attribute(element, (const lxb_char_t *)"data-xbw-node", 13, &length);
+        return id ? JS_NewStringLen(ctx, (const char *)id, length) : JS_NULL;
+    }
+    if (operation == DOM_TEXT) {
+        size_t length = 0;
+        lxb_char_t *text = lxb_dom_node_text_content(node, &length);
+        JSValue result = JS_NewStringLen(ctx, text ? (const char *)text : "",
+                                         text && length <= 4096 ? length : 0);
+        if (text)
+            lxb_dom_document_destroy_text(run->document, text);
+        return result;
+    }
+    static const lxb_char_t hidden[] = "hidden", classname[] = "class";
+    if (operation == DOM_CLASS) {
+        size_t length = 0;
+        const lxb_char_t *value = lxb_dom_element_get_attribute(element, classname, sizeof(classname) - 1, &length);
+        return JS_NewStringLen(ctx, value ? (const char *)value : "", value && length <= 4096 ? length : 0);
+    }
+    if (operation == DOM_HIDDEN)
+        return JS_NewBool(ctx, lxb_dom_element_has_attribute(element, hidden, sizeof(hidden) - 1));
+    if (argc < 3)
+        return JS_UNDEFINED;
+    if (operation == DOM_SET_HIDDEN) {
+        if (JS_ToBool(ctx, argv[2]))
+            lxb_dom_element_set_attribute(element, hidden, sizeof(hidden) - 1, (const lxb_char_t *)"", 0);
+        else
+            lxb_dom_element_remove_attribute(element, hidden, sizeof(hidden) - 1);
+        run->changed = true;
+        return JS_UNDEFINED;
+    }
+    const char *text = JS_ToCStringLen(ctx, &size, argv[2]);
+    if (!text)
+        return JS_EXCEPTION;
+    /* Conversion can call JavaScript, so resolve the element again afterwards. */
+    size_t name_size;
+    name = JS_ToCStringLen(ctx, &name_size, argv[0]);
+    if (!name) {
+        JS_FreeCString(ctx, text);
+        return JS_EXCEPTION;
+    }
+    element = lookup(run, name, name_size, JS_ToBool(ctx, argv[1]));
+    JS_FreeCString(ctx, name);
+    bool okay = element && size <= 4096;
+    if (okay && operation == DOM_SET_CLASS)
+        okay = lxb_dom_element_set_attribute(element, classname, sizeof(classname) - 1,
+                                             (const lxb_char_t *)text, size) != NULL;
+    else if (okay)
+        okay = lxb_dom_node_text_content_set(lxb_dom_interface_node(element),
+                                             (const lxb_char_t *)text, size) == LXB_STATUS_OK;
+    JS_FreeCString(ctx, text);
+    if (okay)
+        run->changed = true;
+    return okay ? JS_UNDEFINED : JS_ThrowRangeError(ctx, "DOM text unavailable or too large");
+}
+
+static int script_type(lxb_dom_node_t *node)
+{
+    if (node->type != LXB_DOM_NODE_TYPE_ELEMENT || node->local_name != LXB_TAG_SCRIPT)
+        return -1;
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
+    size_t length;
+    const lxb_char_t *type = lxb_dom_element_get_attribute(element, (const lxb_char_t *)"type", 4, &length);
+    if (type && length == 6 && !strncasecmp((const char *)type, "module", length))
+        return JS_EVAL_TYPE_MODULE;
+    if (!type || !length || (length == 15 && !strncasecmp((const char *)type, "text/javascript", length)) ||
+        (length == 22 && !strncasecmp((const char *)type, "application/javascript", length)))
+        return JS_EVAL_TYPE_GLOBAL;
+    return -1;
+}
+
+static void free_exception(JSContext *ctx)
+{
+    JSValue error = JS_GetException(ctx);
+    JS_FreeValue(ctx, error);
+}
+
+static struct script_run *run_scripts(lxb_html_document_t *document, browser_resource_loader load,
+                                      void *context, bool live)
+{
+    struct { size_t start, size; int type; } scripts[SCRIPT_LIMIT];
+    size_t count = 0, used = 0, external = 0;
+    lxb_dom_document_t *doc = lxb_dom_interface_document(document);
+    lxb_dom_node_t *root = lxb_dom_interface_node(lxb_dom_document_element(doc));
+    if (!root)
+        return NULL;
+    char *source = NULL;
+    for (lxb_dom_node_t *node = root->first_child; node && count < SCRIPT_LIMIT;) {
+        int type = script_type(node);
+        if (type >= 0) {
+            lxb_dom_element_t *element = lxb_dom_interface_element(node);
+            size_t href_size = 0, length = 0;
+            const lxb_char_t *href = lxb_dom_element_get_attribute(element, (const lxb_char_t *)"src", 3,
+                                                                    &href_size);
+            char *download = NULL;
+            const char *data = NULL;
+            if (href && load && href_size && href_size < BROWSER_URL_BYTES &&
+                external < EXTERNAL_LIMIT && used < SOURCE_LIMIT - 1 &&
+                !memchr(href, 0, href_size) &&
+                !lxb_dom_element_has_attribute(element, (const lxb_char_t *)"integrity", 9)) {
+                ++external;
+                download = load(context, (const char *)href, &length);
+                data = download;
+            } else if (!href && node->first_child && node->first_child->type == LXB_DOM_NODE_TYPE_TEXT) {
+                lexbor_str_t *text = &lxb_dom_interface_character_data(node->first_child)->data;
+                data = (const char *)text->data;
+                length = text->length;
+            }
+            if (data && length && length < SOURCE_LIMIT - used) {
+                if (!source && !(source = malloc(SOURCE_LIMIT))) {
+                    free(download);
+                    return NULL;
+                }
+                memcpy(source + used, data, length);
+                source[used + length] = 0;
+                scripts[count].start = used;
+                scripts[count].size = length;
+                scripts[count++].type = type;
+                used += length + 1;
+            }
+            free(download);
+        }
+        if (node->first_child && node->local_name != LXB_TAG_TEMPLATE) {
+            node = node->first_child;
+        } else {
+            while (node != root && !node->next)
+                node = node->parent;
+            node = node == root ? NULL : node->next;
+        }
+    }
+    if (!count)
+        return NULL;
+    if (live) {
+        unsigned serial = 0;
+        for (lxb_dom_node_t *node = root; node;) {
+            if (node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+                char id[16];
+                int size = snprintf(id, sizeof(id), "%u", ++serial);
+                if (!lxb_dom_element_set_attribute(lxb_dom_interface_element(node),
+                    (const lxb_char_t *)"data-xbw-node", 13, (const lxb_char_t *)id, (size_t)size)) {
+                    free(source);
+                    return NULL;
+                }
+            }
+            if (node->first_child && node->local_name != LXB_TAG_TEMPLATE) {
+                node = node->first_child;
+            } else {
+                while (node != root && !node->next)
+                    node = node->parent;
+                node = node == root ? NULL : node->next;
+            }
+        }
+    }
+
+    static const JSMallocFunctions memory = {allocate_zero, allocate, release, resize, allocation_size};
+    struct script_run *run = calloc(1, sizeof(*run));
+    if (!run) {
+        free(source);
+        return NULL;
+    }
+    run->document = doc;
+    run->deadline = now_ms() + TIME_LIMIT_MS;
+    run->dom_calls = DOM_CALL_LIMIT;
+    JSRuntime *runtime = JS_NewRuntime2(&memory, run);
+    if (!runtime) {
+        free(run);
+        free(source);
+        return NULL;
+    }
+    JS_SetInterruptHandler(runtime, interrupt, run);
+    JS_SetMaxStackSize(runtime, STACK_LIMIT);
+    JS_SetCanBlock(runtime, false);
+    JSContext *ctx = JS_NewContext(runtime);
+    if (!ctx) {
+        JS_FreeRuntime(runtime);
+        free(run);
+        free(source);
+        return NULL;
+    }
+
+    run->runtime = runtime;
+    JS_SetGCThreshold(runtime, 256 * 1024);
+    run->context = ctx;
+    JS_SetContextOpaque(ctx, run);
+    JSValue global = JS_GetGlobalObject(ctx);
+    const char *const names[] = {"__has", "__text", "__setText", "__hidden", "__setHidden", "__class", "__setClass", "__nodeId"};
+    for (int i = 0; i < (int)(sizeof(names) / sizeof(*names)); ++i)
+        JS_SetPropertyStr(ctx, global, names[i],
+                          JS_NewCFunctionMagic(ctx, dom_access, names[i], 3, JS_CFUNC_generic_magic, i));
+    JS_FreeValue(ctx, global);
+
+    static const char setup[] =
+        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId){"
+        "  if(typeof console==='undefined'){"
+        "    globalThis.console={log:function(){},warn:function(){},error:function(){},"
+        "      info:function(){},debug:function(){},trace:function(){}};"
+        "  }"
+        "  const ready=[], listeners=[];"
+        "  function node(key,selector){"
+        "    key=String(key); if(!has(key,selector))return null;"
+        "    const id=nodeId(key,selector);"
+        "    if(id!==null){ key='[data-xbw-node=\"'+id+'\"]'; selector=true; }"
+        "    return {addEventListener(type,fn){"
+        "      if(id!==null&&type==='click'&&typeof fn==='function'&&listeners.length<64)listeners.push([id,fn]);},"
+        "      get textContent(){return text(key,selector);},"
+        "      set textContent(value){setText(key,selector,String(value));},"
+        "      get className(){return getClass(key,selector);},"
+        "      set className(value){setClass(key,selector,String(value));},"
+        "      get hidden(){return hidden(key,selector);},"
+        "      set hidden(value){setHidden(key,selector,!!value);}};"
+        "  }"
+        "  globalThis.window=globalThis;"
+        "  globalThis.document={getElementById:id=>node(id,false),querySelector:key=>node(key,true),"
+        "    addEventListener:(type,fn)=>{if(type==='DOMContentLoaded'&&typeof fn==='function'&&ready.length<32)ready.push(fn);}};"
+        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId'])delete globalThis[key];"
+        "  return id=>{if(id===undefined){for(const fn of ready)fn.call(document,{type:'DOMContentLoaded'});return;}"
+        "    const target=node('[data-xbw-node=\"'+id+'\"]',true);"
+        "    for(const entry of listeners.slice())if(entry[0]===id)entry[1].call(target,{type:'click',target});};"
+        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId);";
+    JSValue ready = JS_Eval(ctx, setup, sizeof(setup) - 1, "<dom>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(ready)) {
+        free_exception(ctx);
+    } else {
+        for (size_t i = 0; i < count && !interrupt(ctx, run); ++i) {
+            char filename[24];
+            snprintf(filename, sizeof(filename), "<inline-%u>", (unsigned)i);
+            JSValue result = JS_Eval(ctx, source + scripts[i].start, scripts[i].size,
+                                     filename, scripts[i].type);
+            if (JS_IsException(result))
+                free_exception(ctx);
+            JS_FreeValue(ctx, result);
+        }
+        if (!interrupt(ctx, run)) {
+            JSValue result = JS_Call(ctx, ready, JS_UNDEFINED, 0, NULL);
+            if (JS_IsException(result))
+                free_exception(ctx);
+            JS_FreeValue(ctx, result);
+        }
+        for (unsigned i = 0; i < JOB_LIMIT && !interrupt(ctx, run); ++i) {
+            JSContext *job_ctx = NULL;
+            int result = JS_ExecutePendingJob(runtime, &job_ctx);
+            if (result < 0 && job_ctx)
+                free_exception(job_ctx);
+            if (result <= 0)
+                break;
+        }
+    }
+    free(source);
+    if (live && !JS_IsException(ready)) {
+        run->dispatch = ready;
+        return run;
+    }
+    JS_FreeValue(ctx, ready);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(runtime);
+    free(run);
+    return NULL;
+}
+
+void browser_run_scripts(lxb_html_document_t *document, browser_resource_loader load, void *context)
+{
+    run_scripts(document, load, context, false);
+}
+
+struct script_run *browser_script_start(lxb_html_document_t *document, browser_resource_loader load, void *context)
+{
+    return run_scripts(document, load, context, true);
+}
+
+bool browser_script_click(struct script_run *run, const char *id)
+{
+    if (!run || !id || !*id || strlen(id) > 10 || id[strspn(id, "0123456789")])
+        return false;
+    JS_UpdateStackTop(run->runtime);
+    run->deadline = now_ms() + 12;
+    run->interrupt_checks = 0;
+    run->dom_calls = DOM_CALL_LIMIT;
+    run->changed = false;
+    JSValue argument = JS_NewString(run->context, id);
+    if (JS_IsException(argument)) {
+        free_exception(run->context);
+        return false;
+    }
+    JSValue result = JS_Call(run->context, run->dispatch, JS_UNDEFINED, 1, &argument);
+    if (JS_IsException(result))
+        free_exception(run->context);
+    JS_FreeValue(run->context, result);
+    JS_FreeValue(run->context, argument);
+    for (unsigned i = 0; i < JOB_LIMIT && !interrupt(run->context, run); ++i) {
+        JSContext *job = NULL;
+        int status = JS_ExecutePendingJob(run->runtime, &job);
+        if (status < 0 && job)
+            free_exception(job);
+        if (status <= 0)
+            break;
+    }
+    return run->changed;
+}
+
+void browser_script_close(struct script_run *run)
+{
+    if (!run)
+        return;
+    JS_UpdateStackTop(run->runtime);
+    JS_FreeValue(run->context, run->dispatch);
+    JS_FreeContext(run->context);
+    JS_FreeRuntime(run->runtime);
+    free(run);
+}

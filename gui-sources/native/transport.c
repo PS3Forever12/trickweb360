@@ -1,0 +1,1131 @@
+#include "transport.h"
+#include "renderer.h"
+#include "charset.h"
+#include "gate.h"
+
+#include <ctype.h>
+#ifdef XB360_VIDEO
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <curl/curl.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <strings.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static CURLSH *shared_curl;
+static pthread_mutex_t share_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* libcurl requires locking callbacks when one share handle is used by more
+ * than one thread (prefetch worker + UI image viewer). */
+static void share_lock(CURL *handle, curl_lock_data data, curl_lock_access access, void *user)
+{
+    (void)handle; (void)data; (void)access; (void)user;
+    pthread_mutex_lock(&share_mutex);
+}
+
+static void share_unlock(CURL *handle, curl_lock_data data, void *user)
+{
+    (void)handle; (void)data; (void)user;
+    pthread_mutex_unlock(&share_mutex);
+}
+
+int transport_start(void)
+{
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+        return 1;
+    shared_curl = curl_share_init();
+    if (shared_curl) {
+        curl_share_setopt(shared_curl, CURLSHOPT_LOCKFUNC, share_lock);
+        curl_share_setopt(shared_curl, CURLSHOPT_UNLOCKFUNC, share_unlock);
+        curl_share_setopt(shared_curl, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
+        curl_share_setopt(shared_curl, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+        curl_share_setopt(shared_curl, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+    }
+    return 0;
+}
+
+void transport_stop(void)
+{
+    if (shared_curl) {
+        curl_share_cleanup(shared_curl);
+        shared_curl = NULL;
+    }
+    curl_global_cleanup();
+}
+
+enum { MAX_BODY = 2 * 1024 * 1024 };
+
+enum request_kind { REQUEST_PAGE, REQUEST_BROWSER, REQUEST_CA, REQUEST_RESOURCE, REQUEST_CSS,
+                   REQUEST_IMAGE, REQUEST_GATE_INIT, REQUEST_GATE_CHALLENGE };
+
+struct response_body {
+    struct page *page;
+    size_t limit;
+    bool allow_video_file;
+    const char *failure;
+    atomic_size_t *downloaded;
+};
+
+/* ------------------------------------------------------------------------- */
+/* Resource cache: keeps fetched CSS/JS/images in RAM so a page that asks for
+ * the same URL twice (prefetch pass + litehtml layout) does not hit the net.  */
+enum { CACHE_BUDGET = 8 * 1024 * 1024, CACHE_SLOTS = 160, CACHE_URL = 512 };
+
+struct cache_slot {
+    char *url;
+    char *data;
+    size_t size;
+    unsigned long long used;
+};
+
+static struct cache_slot cache_slots[CACHE_SLOTS];
+static size_t cache_bytes;
+static unsigned long long cache_tick;
+static unsigned cache_hits, cache_misses;
+static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+enum { BLOCK_SLOTS = 32 };
+static char *blocked_urls[BLOCK_SLOTS];
+static unsigned block_next;
+static unsigned blocked_count;
+static unsigned prefetch_stored, prefetch_incomplete, prefetch_http_bad, prefetch_body_bad;
+
+static int cache_find(const char *url)
+{
+    for (int i = 0; i < CACHE_SLOTS; ++i)
+        if (cache_slots[i].url && !strcmp(cache_slots[i].url, url))
+            return i;
+    return -1;
+}
+
+static bool cache_contains(const char *url)
+{
+    if (!url)
+        return false;
+    pthread_mutex_lock(&cache_lock);
+    int index = cache_find(url);
+    if (index >= 0)
+        cache_slots[index].used = ++cache_tick;
+    pthread_mutex_unlock(&cache_lock);
+    return index >= 0;
+}
+
+static char *cache_lookup(const char *url, size_t *size)
+{
+    if (!url)
+        return NULL;
+    pthread_mutex_lock(&cache_lock);
+    int index = cache_find(url);
+    char *copy = NULL;
+    if (index >= 0) {
+        copy = malloc(cache_slots[index].size + 1);
+        if (copy) {
+            memcpy(copy, cache_slots[index].data, cache_slots[index].size);
+            copy[cache_slots[index].size] = 0;
+            *size = cache_slots[index].size;
+            cache_slots[index].used = ++cache_tick;
+            ++cache_hits;
+        }
+    } else {
+        ++cache_misses;
+    }
+    pthread_mutex_unlock(&cache_lock);
+    return copy;
+}
+
+static void cache_evict(void)
+{
+    while (cache_bytes > CACHE_BUDGET) {
+        int oldest = -1;
+        unsigned long long age = ~0ull;
+        for (int i = 0; i < CACHE_SLOTS; ++i)
+            if (cache_slots[i].url && cache_slots[i].used < age) {
+                age = cache_slots[i].used;
+                oldest = i;
+            }
+        if (oldest < 0)
+            break;
+        cache_bytes -= cache_slots[oldest].size;
+        free(cache_slots[oldest].url);
+        free(cache_slots[oldest].data);
+        cache_slots[oldest] = (struct cache_slot){0};
+    }
+}
+
+static void cache_store(const char *url, const char *data, size_t size)
+{
+    if (!url || !data || !size || size > CACHE_BUDGET || strlen(url) >= CACHE_URL)
+        return;
+    pthread_mutex_lock(&cache_lock);
+    int index = cache_find(url);
+    if (index >= 0) {
+        cache_bytes -= cache_slots[index].size;
+    } else {
+        for (int i = 0; i < CACHE_SLOTS; ++i)
+            if (!cache_slots[i].url) {
+                index = i;
+                break;
+            }
+        if (index < 0) {
+            int oldest = 0;
+            for (int i = 1; i < CACHE_SLOTS; ++i)
+                if (cache_slots[i].used < cache_slots[oldest].used)
+                    oldest = i;
+            cache_bytes -= cache_slots[oldest].size;
+            free(cache_slots[oldest].url);
+            free(cache_slots[oldest].data);
+            cache_slots[oldest] = (struct cache_slot){0};
+            index = oldest;
+        }
+        cache_slots[index].url = malloc(strlen(url) + 1);
+        if (!cache_slots[index].url) {
+            pthread_mutex_unlock(&cache_lock);
+            return;
+        }
+        strcpy(cache_slots[index].url, url);
+    }
+    char *copy = malloc(size);
+    if (!copy) {
+        if (cache_slots[index].url) {
+            free(cache_slots[index].url);
+            cache_slots[index] = (struct cache_slot){0};
+        }
+        pthread_mutex_unlock(&cache_lock);
+        return;
+    }
+    memcpy(copy, data, size);
+    free(cache_slots[index].data);
+    cache_slots[index].data = copy;
+    cache_slots[index].size = size;
+    cache_slots[index].used = ++cache_tick;
+    cache_bytes += size;
+    cache_evict();
+    pthread_mutex_unlock(&cache_lock);
+}
+
+void transport_cache_report(unsigned *hits, unsigned *misses, unsigned *entries, size_t *bytes)
+{
+    pthread_mutex_lock(&cache_lock);
+    if (hits)
+        *hits = cache_hits;
+    if (misses)
+        *misses = cache_misses;
+    if (entries) {
+        unsigned count = 0;
+        for (int i = 0; i < CACHE_SLOTS; ++i)
+            count += cache_slots[i].url ? 1 : 0;
+        *entries = count;
+    }
+    if (bytes)
+        *bytes = cache_bytes;
+    pthread_mutex_unlock(&cache_lock);
+}
+
+void transport_cache_reset_page(void)
+{
+    pthread_mutex_lock(&cache_lock);
+    cache_hits = cache_misses = 0;
+    for (int i = 0; i < BLOCK_SLOTS; ++i) {
+        free(blocked_urls[i]);
+        blocked_urls[i] = NULL;
+    }
+    block_next = 0;
+    blocked_count = 0;
+    pthread_mutex_unlock(&cache_lock);
+}
+
+/* URLs that already failed (403, bot checks, unsupported format such as AVIF)
+ * are remembered for the current page, so litehtml does not pay for the same
+ * dead request again during layout.  That is where the long stalls came from. */
+static bool block_contains(const char *url)
+{
+    if (!url)
+        return false;
+    pthread_mutex_lock(&cache_lock);
+    bool found = false;
+    for (int i = 0; i < BLOCK_SLOTS && !found; ++i)
+        found = blocked_urls[i] && !strcmp(blocked_urls[i], url);
+    pthread_mutex_unlock(&cache_lock);
+    return found;
+}
+
+static void block_add(const char *url)
+{
+    if (!url || strlen(url) >= CACHE_URL)
+        return;
+    pthread_mutex_lock(&cache_lock);
+    for (int i = 0; i < BLOCK_SLOTS; ++i)
+        if (blocked_urls[i] && !strcmp(blocked_urls[i], url)) {
+            pthread_mutex_unlock(&cache_lock);
+            return;
+        }
+    int slot = -1;
+    for (int i = 0; i < BLOCK_SLOTS; ++i)
+        if (!blocked_urls[i]) {
+            slot = i;
+            break;
+        }
+    if (slot < 0) {
+        slot = (int)(block_next % BLOCK_SLOTS);
+        ++block_next;
+        free(blocked_urls[slot]);
+    } else {
+        ++blocked_count;
+    }
+    blocked_urls[slot] = malloc(strlen(url) + 1);
+    if (blocked_urls[slot])
+        strcpy(blocked_urls[slot], url);
+    else
+        blocked_urls[slot] = NULL;
+    pthread_mutex_unlock(&cache_lock);
+}
+
+unsigned transport_blocked_count(void)
+{
+    pthread_mutex_lock(&cache_lock);
+    unsigned count = blocked_count;
+    pthread_mutex_unlock(&cache_lock);
+    return count;
+}
+
+/* ------------------------------------------------------------------------- */
+
+#ifdef XB360_VIDEO
+enum { VIDEO_FILE_LIMIT = 32 * 1024 * 1024 };
+
+bool browser_video_cache_open(struct page *page)
+{
+    static atomic_uint sequence;
+    for (unsigned i = 0; i < 128; ++i) {
+        char path[sizeof(page->video_path)];
+        snprintf(path, sizeof(path), "game:/xbw-video-%08x.tmp",
+                 atomic_fetch_add_explicit(&sequence, 1, memory_order_relaxed));
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST)
+                continue;
+            return false;
+        }
+        FILE *file = fdopen(fd, "w+b");
+        if (!file) {
+            close(fd);
+            remove(path);
+            return false;
+        }
+        page->video_file = file;
+        strcpy(page->video_path, path);
+        return true;
+    }
+    return false;
+}
+
+static bool spill_video(struct page *page)
+{
+    if (!browser_video_cache_open(page) ||
+        fwrite(page->body, 1, page->size, page->video_file) != page->size)
+        return false;
+    free(page->body);
+    page->body = NULL;
+    return true;
+}
+#endif
+
+static size_t append_body(char *data, size_t size, size_t count, void *context)
+{
+    struct response_body *response = context;
+    struct page *page = response->page;
+    if (!size || !count || count > SIZE_MAX / size)
+        return 0;
+    size_t bytes = size * count;
+#ifdef XB360_VIDEO
+    if (!page->video_file && response->allow_video_file && bytes > response->limit - page->size &&
+        page->size >= 8 && !memcmp(page->body + 4, "ftyp", 4)) {
+        if (!spill_video(page)) {
+            response->failure = "Could not write video cache in the application folder.";
+            return 0;
+        }
+        response->limit = VIDEO_FILE_LIMIT;
+    }
+#endif
+    if (bytes > response->limit - page->size) {
+        response->failure = page->video_file ? "Video exceeds the 32 MiB disk cache limit." :
+                                              "Response exceeds the download limit.";
+        return 0;
+    }
+    if (page->video_file) {
+        if (fwrite(data, 1, bytes, page->video_file) != bytes) {
+            response->failure = "Could not write video cache.";
+            return 0;
+        }
+        page->size += bytes;
+        if (response->downloaded)
+            atomic_store_explicit(response->downloaded, page->size, memory_order_relaxed);
+        return bytes;
+    }
+    char *body = realloc(page->body, page->size + bytes + 1);
+    if (!body)
+        return 0;
+    memcpy(body + page->size, data, bytes);
+    page->size += bytes;
+    body[page->size] = 0;
+    page->body = body;
+    if (response->downloaded)
+        atomic_store_explicit(response->downloaded, page->size, memory_order_relaxed);
+    return bytes;
+}
+
+static const char *accept_header(enum request_kind kind)
+{
+    switch (kind) {
+    case REQUEST_IMAGE:
+        return "Accept: image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
+    case REQUEST_CSS:
+        return "Accept: text/css,*/*;q=0.1";
+    case REQUEST_RESOURCE:
+        return "Accept: */*";
+    case REQUEST_GATE_INIT:
+        return "Accept: application/json";
+    case REQUEST_GATE_CHALLENGE:
+        return "Accept: text/plain";
+    default:
+        return NULL;
+    }
+}
+
+static CURLcode configure_easy(CURL *curl, const char *url, const char *ca_file, enum request_kind kind,
+                               struct page *page, struct response_body *response, char *details,
+                               struct curl_slist **headers_out)
+{
+    CURLcode status;
+    bool resource = kind >= REQUEST_RESOURCE;
+    size_t path_length = strcspn(url, "?#");
+    bool direct_video = kind == REQUEST_BROWSER && path_length >= 4 &&
+                        !strncasecmp(url + path_length - 4, ".mp4", 4);
+    struct curl_slist *headers = NULL;
+    *headers_out = NULL;
+#define OPTION(key, value) do { \
+    status = curl_easy_setopt(curl, key, value); \
+    if (status != CURLE_OK) goto fail; \
+} while (0)
+    OPTION(CURLOPT_ERRORBUFFER, details);
+    OPTION(CURLOPT_URL, url);
+    if (ca_file)
+        OPTION(CURLOPT_CAINFO, ca_file);
+    OPTION(CURLOPT_PROTOCOLS_STR, kind == REQUEST_CA ? "https" : "http,https");
+    OPTION(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    OPTION(CURLOPT_FOLLOWLOCATION, 1L);
+    OPTION(CURLOPT_MAXREDIRS, 8L);
+    OPTION(CURLOPT_TIMEOUT, resource ? 6L : kind == REQUEST_CA ? 15L : direct_video ? 240L : 30L);
+    OPTION(CURLOPT_CONNECTTIMEOUT, 5L);
+    OPTION(CURLOPT_ACCEPT_ENCODING, "");
+    OPTION(CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0");
+    const char *accept = accept_header(kind);
+    if (accept)
+        headers = curl_slist_append(headers, accept);
+    if (resource) {
+        // Client hints let CDNs serve a 1280x720-friendly, lighter asset.
+        headers = curl_slist_append(headers, "DPR: 1");
+        headers = curl_slist_append(headers, "Viewport-Width: 1280");
+        headers = curl_slist_append(headers, "Save-Data: on");
+    }
+    if (headers)
+        OPTION(CURLOPT_HTTPHEADER, headers);
+    if (shared_curl)
+        OPTION(CURLOPT_SHARE, shared_curl);
+    OPTION(CURLOPT_COOKIEFILE, "");
+    OPTION(CURLOPT_WRITEFUNCTION, append_body);
+    OPTION(CURLOPT_WRITEDATA, response);
+    if (curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_HTTP2)
+        OPTION(CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+#undef OPTION
+    *headers_out = headers;
+    (void)page;
+    return CURLE_OK;
+fail:
+    curl_slist_free_all(headers);
+    return status;
+}
+
+static CURLcode fetch(const char *url, const char *ca_file, const char *referer, enum request_kind kind,
+                      struct page *page, char *error, size_t error_size, atomic_size_t *downloaded)
+{
+    *page = (struct page){0};
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        snprintf(error, error_size, "curl_easy_init failed");
+        return CURLE_FAILED_INIT;
+    }
+
+    char details[CURL_ERROR_SIZE] = {0};
+    CURLcode status;
+    bool resource = kind >= REQUEST_RESOURCE;
+    struct response_body response = {.page = page,
+        .limit = kind == REQUEST_CSS ? 256 * 1024 : kind == REQUEST_IMAGE ? 1024 * 1024 :
+                 resource ? 64 * 1024 : MAX_BODY,
+        .allow_video_file = kind == REQUEST_BROWSER, .downloaded = downloaded};
+    struct curl_slist *headers = NULL;
+    status = configure_easy(curl, url, ca_file, kind, page, &response, details, &headers);
+    if (status == CURLE_OK && referer && referer[0])
+        status = curl_easy_setopt(curl, CURLOPT_REFERER, referer);
+    if (status != CURLE_OK)
+        goto finish;
+    status = curl_easy_perform(curl);
+    if (status == CURLE_OK && page->video_file &&
+        (fflush(page->video_file) != 0 || fseek(page->video_file, 0, SEEK_SET) != 0)) {
+        status = CURLE_WRITE_ERROR;
+        response.failure = "Could not finalize video cache.";
+    }
+    if (status == CURLE_OK)
+        status = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &page->status);
+
+    if (status == CURLE_OK)
+        status = curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &page->http_version);
+
+    if (status == CURLE_OK) {
+        char *type = NULL;
+        status = curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &type);
+        if (type) {
+            size_t length = strcspn(type, "; ");
+            if (length < sizeof(page->media_type)) {
+                memcpy(page->media_type, type, length);
+                page->media_type[length] = 0;
+            }
+        }
+    }
+
+    if (status == CURLE_OK) {
+        char *effective = NULL;
+        status = curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective);
+        if (effective && strlen(effective) < sizeof(page->effective_url))
+            strcpy(page->effective_url, effective);
+    }
+
+    if (status == CURLE_OK) {
+        struct curl_header *encoding = NULL;
+        if (curl_easy_header(curl, "Content-Encoding", 0, CURLH_HEADER, -1, &encoding) == CURLHE_OK)
+            snprintf(page->content_encoding, sizeof(page->content_encoding), "%s", encoding->value);
+    }
+
+finish:
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    if (status != CURLE_OK) {
+        snprintf(error, error_size, "curl %d: %s", (int)status, response.failure ? response.failure : (*details ? details : curl_easy_strerror(status)));
+        free_page(page);
+    }
+    return status;
+}
+
+int fetch_page(const char *url, const char *ca_file, struct page *page, char *error, size_t error_size)
+{
+    return fetch(url, ca_file, NULL, REQUEST_PAGE, page, error, error_size, NULL) != CURLE_OK;
+}
+
+static bool add_www(const char *url, char *out, size_t capacity)
+{
+    CURLU *handle = curl_url();
+    char *host = NULL, *expanded = NULL, *port = NULL;
+    bool ok = false;
+
+    if (handle && curl_url_set(handle, CURLUPART_URL, url, CURLU_DISALLOW_USER) == CURLUE_OK &&
+        curl_url_get(handle, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+        curl_url_get(handle, CURLUPART_PORT, &port, 0) == CURLUE_NO_PORT &&
+        strncasecmp(host, "www.", 4) != 0) {
+        const char *suffix = strrchr(host, '.');
+        char with_www[512];
+        int length = snprintf(with_www, sizeof(with_www), "www.%s", host);
+        if (suffix && suffix[1] && isalpha((unsigned char)suffix[1]) &&
+            length > 0 && (size_t)length < sizeof(with_www) &&
+            curl_url_set(handle, CURLUPART_HOST, with_www, 0) == CURLUE_OK &&
+            curl_url_get(handle, CURLUPART_URL, &expanded, 0) == CURLUE_OK &&
+            strlen(expanded) < capacity) {
+            strcpy(out, expanded);
+            ok = true;
+        }
+    }
+
+    curl_free(port);
+    curl_free(host);
+    curl_free(expanded);
+    if (handle)
+        curl_url_cleanup(handle);
+    return ok;
+}
+
+int fetch_browser_page(char *url, size_t url_capacity, bool try_www, const char *ca_file,
+                       struct page *page, char *error, size_t error_size, atomic_size_t *downloaded)
+{
+    CURLcode status = fetch(url, ca_file, NULL, REQUEST_BROWSER, page, error, error_size, downloaded);
+    char alternate[512];
+    if (status == CURLE_COULDNT_RESOLVE_HOST && try_www &&
+        add_www(url, alternate, sizeof(alternate)) && strlen(alternate) < url_capacity) {
+        status = fetch(alternate, ca_file, NULL, REQUEST_BROWSER, page, error, error_size, downloaded);
+        if (status == CURLE_OK)
+            strcpy(url, alternate);
+    }
+    return status != CURLE_OK;
+}
+
+int fetch_ca_bundle(const char *bootstrap_ca, struct page *page, char *error, size_t error_size)
+{
+    return fetch("https://curl.se/ca/cacert.pem", bootstrap_ca, NULL, REQUEST_CA, page, error, error_size, NULL) != CURLE_OK;
+}
+
+/* Copy a URL string, percent-encoding bytes that libcurl refuses to parse
+ * (spaces, control characters, raw non-ASCII) while keeping existing escapes. */
+static void url_sanitize(const char *input, char *output, size_t capacity)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t written = 0;
+    if (!capacity)
+        return;
+    for (const unsigned char *p = (const unsigned char *)input; *p; ++p) {
+        unsigned char c = *p;
+        bool encode = c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' ||
+                      c == '^' || c == '`' || c == '{' || c == '|' || c == '}';
+        if (encode) {
+            if (written + 3 >= capacity)
+                break;
+            output[written++] = '%';
+            output[written++] = hex[c >> 4];
+            output[written++] = hex[c & 15];
+        } else {
+            if (written + 1 >= capacity)
+                break;
+            output[written++] = (char)c;
+        }
+    }
+    output[written] = 0;
+}
+
+static int parse_page_url(const char *base, const char *href, char *url, size_t length)
+{
+    CURLU *handle = curl_url();
+    char *scheme = NULL;
+    char *resolved = NULL;
+    char safe_base[BROWSER_URL_BYTES];
+    char safe_href[BROWSER_URL_BYTES];
+    /* Some forums (vBulletin on pspx.ru) put raw spaces and Cyrillic bytes in
+     * image links.  curl_url_set rejects those, so percent-encode them first. */
+    const char *base_text = base;
+    if (base && *base) {
+        url_sanitize(base, safe_base, sizeof(safe_base));
+        base_text = safe_base;
+    }
+    url_sanitize(href, safe_href, sizeof(safe_href));
+    if (!safe_href[0])
+        return 1;
+    int success = handle &&
+        (!base_text || (*base_text &&
+                   curl_url_set(handle, CURLUPART_URL, base_text, CURLU_DISALLOW_USER) == CURLUE_OK)) &&
+        curl_url_set(handle, CURLUPART_URL, safe_href,
+                     CURLU_DISALLOW_USER | (base ? 0 : CURLU_DEFAULT_SCHEME)) == CURLUE_OK &&
+        curl_url_get(handle, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+        (!strcmp(scheme, "http") || !strcmp(scheme, "https")) &&
+        curl_url_get(handle, CURLUPART_URL, &resolved, 0) == CURLUE_OK &&
+        strlen(resolved) < length;
+    if (success)
+        strcpy(url, resolved);
+    curl_free(scheme);
+    curl_free(resolved);
+    if (handle)
+        curl_url_cleanup(handle);
+    return success ? 0 : 1;
+}
+
+int normalize_page_url(const char *input, char *url, size_t length)
+{
+    return parse_page_url(NULL, input, url, length);
+}
+
+int resolve_page_link(const char *base, const char *href, char *url, size_t length)
+{
+    return parse_page_url(base, href, url, length);
+}
+
+static bool same_origin(const char *document, const char *resource)
+{
+    CURLU *left = curl_url(), *right = curl_url();
+    bool matches = left && right &&
+        curl_url_set(left, CURLUPART_URL, document, CURLU_DISALLOW_USER) == CURLUE_OK &&
+        curl_url_set(right, CURLUPART_URL, resource, CURLU_DISALLOW_USER) == CURLUE_OK;
+    const CURLUPart parts[] = {CURLUPART_SCHEME, CURLUPART_HOST, CURLUPART_PORT};
+    for (size_t i = 0; matches && i < sizeof(parts) / sizeof(*parts); ++i) {
+        char *a = NULL, *b = NULL;
+        matches = curl_url_get(left, parts[i], &a, CURLU_DEFAULT_PORT) == CURLUE_OK &&
+                  curl_url_get(right, parts[i], &b, CURLU_DEFAULT_PORT) == CURLUE_OK &&
+                  !strcasecmp(a, b);
+        curl_free(a);
+        curl_free(b);
+    }
+    if (left)
+        curl_url_cleanup(left);
+    if (right)
+        curl_url_cleanup(right);
+    return matches;
+}
+
+enum resource_kind { RESOURCE_STYLE, RESOURCE_SCRIPT, RESOURCE_IMAGE };
+
+static bool sniff_image(const char *data, size_t size)
+{
+    if (!data || size < 4)
+        return false;
+    static const unsigned char png[] = {137, 'P', 'N', 'G', 13, 10, 26, 10};
+    static const unsigned char jpeg[] = {255, 216, 255};
+    if (size >= sizeof(png) && !memcmp(data, png, sizeof(png)))
+        return true;
+    if (!memcmp(data, jpeg, sizeof(jpeg)))
+        return true;
+    if (size >= 6 && (!memcmp(data, "GIF87a", 6) || !memcmp(data, "GIF89a", 6)))
+        return true;
+    if (size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4))
+        return true;
+    if (size >= 5) {
+        size_t i = size >= 3 && !memcmp(data, "\xef\xbb\xbf", 3) ? 3 : 0;
+        while (i < size && isspace((unsigned char)data[i]))
+            ++i;
+        if (size - i >= 4 && !memcmp(data + i, "<svg", 4))
+            return true;
+    }
+    return false;
+}
+
+static bool looks_like_css(const char *data, size_t size)
+{
+    if (!data || size < 2)
+        return false;
+    bool brace = false;
+    for (size_t i = 0; i < size && i < 4096; ++i)
+        if (data[i] == '{') {
+            brace = true;
+            break;
+        }
+    return brace;
+}
+
+static bool looks_like_script(const char *data, size_t size)
+{
+    return data && size > 0;
+}
+
+static bool mime_supported(const char *mime, enum resource_kind kind)
+{
+    if (kind == RESOURCE_STYLE)
+        return !strcasecmp(mime, "text/css");
+    if (kind == RESOURCE_SCRIPT)
+        return !strcasecmp(mime, "text/javascript") || !strcasecmp(mime, "application/javascript") ||
+               !strcasecmp(mime, "application/x-javascript") || !strcasecmp(mime, "text/ecmascript");
+    return !strcasecmp(mime, "image/png") || !strcasecmp(mime, "image/jpeg") ||
+           !strcasecmp(mime, "image/jpg") || !strcasecmp(mime, "image/webp") ||
+           !strcasecmp(mime, "image/gif") || !strcasecmp(mime, "image/svg+xml");
+}
+
+static bool resource_supported(enum resource_kind kind, const char *mime, const char *url,
+                               const char *body, size_t size)
+{
+    if (mime_supported(mime, kind))
+        return true;
+    bool generic = !mime[0] || !strcasecmp(mime, "application/octet-stream") ||
+                   !strcasecmp(mime, "binary/octet-stream");
+    if (kind == RESOURCE_IMAGE)
+        return sniff_image(body, size);
+    if (kind == RESOURCE_STYLE) {
+        const char *path = strchr(url, '?');
+        size_t length = path ? (size_t)(path - url) : strlen(url);
+        bool css_url = length >= 4 && !strncasecmp(url + length - 4, ".css", 4);
+        return generic && (css_url || looks_like_css(body, size));
+    }
+    if (kind == RESOURCE_SCRIPT) {
+        const char *path = strchr(url, '?');
+        size_t length = path ? (size_t)(path - url) : strlen(url);
+        bool js_url = length >= 3 && !strncasecmp(url + length - 3, ".js", 3);
+        return js_url && generic && looks_like_script(body, size);
+    }
+    return false;
+}
+
+static char *fetch_resource(const char *document, const char *href, const char *ca_file,
+                            size_t *size, enum resource_kind kind)
+{
+    char url[BROWSER_URL_BYTES], error[256];
+    struct page resource;
+    *size = 0;
+    if (resolve_page_link(document, href, url, sizeof(url)))
+        return NULL;
+    if (kind == RESOURCE_SCRIPT && !same_origin(document, url))
+        return NULL;
+    char *cached = cache_lookup(url, size);
+    if (cached)
+        return cached;
+    if (block_contains(url))
+        return NULL;
+    enum request_kind request = kind == RESOURCE_STYLE ? REQUEST_CSS :
+                                kind == RESOURCE_IMAGE ? REQUEST_IMAGE : REQUEST_RESOURCE;
+    if (fetch(url, ca_file, document, request, &resource, error, sizeof(error), NULL) != CURLE_OK)
+        return NULL;
+    if (kind == RESOURCE_SCRIPT && resource.effective_url[0] &&
+        !same_origin(document, resource.effective_url)) {
+        free_page(&resource);
+        return NULL;
+    }
+    if (resource.status != 200 ||
+        !resource_supported(kind, resource.media_type, url, resource.body, resource.size)) {
+        free_page(&resource);
+        block_add(url);
+        return NULL;
+    }
+    if (kind != RESOURCE_IMAGE && resource.body && resource.size) {
+        size_t converted = 0;
+        char charset[32] = "";
+        char *utf8 = charset_convert_to_utf8(resource.body, resource.size,
+                                             resource.media_type, &converted,
+                                             charset, sizeof(charset));
+        if (utf8) {
+            free(resource.body);
+            resource.body = utf8;
+            resource.size = converted;
+        }
+    }
+    *size = resource.size;
+    cache_store(url, resource.body, resource.size);
+    return resource.body;
+}
+
+char *fetch_stylesheet(const char *document, const char *href, const char *ca_file, size_t *size)
+{
+    return fetch_resource(document, href, ca_file, size, RESOURCE_STYLE);
+}
+
+char *fetch_script(const char *document, const char *href, const char *ca_file, size_t *size)
+{
+    return fetch_resource(document, href, ca_file, size, RESOURCE_SCRIPT);
+}
+
+char *fetch_layout_image(const char *document, const char *href, const char *ca_file, size_t *size)
+{
+    return fetch_resource(document, href, ca_file, size, RESOURCE_IMAGE);
+}
+
+/* Warm the cache for the most promising images before litehtml asks for them.
+ * They are fetched in parallel with curl_multi, but the layout itself stays
+ * synchronous: every load_image() call then hits the RAM cache. */
+struct prefetch_item {
+    CURL *easy;
+    struct page page;
+    struct response_body response;
+    struct curl_slist *headers;
+    char url[BROWSER_URL_BYTES];
+    char details[CURL_ERROR_SIZE];
+    CURLcode result;
+    bool ok;
+};
+
+void transport_prefetch(const char *document, const char *ca_file, const char *const *urls, unsigned count)
+{
+    enum { PREFETCH_LIMIT = 8, PREFETCH_DEADLINE_MS = 6000 };
+    if (!document || !urls || !count)
+        return;
+    pthread_mutex_lock(&cache_lock);
+    prefetch_stored = prefetch_incomplete = prefetch_http_bad = prefetch_body_bad = 0;
+    pthread_mutex_unlock(&cache_lock);
+    unsigned long long started = 0;
+    {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+            started = (unsigned long long)now.tv_sec * 1000 + (unsigned long long)now.tv_nsec / 1000000;
+    }
+    /* Fetch every unique URL in batches of 8 so that pages with 60+ images
+     * (vBulletin) fill the RAM cache before litehtml starts layout. */
+    for (unsigned offset = 0; offset < count; offset += PREFETCH_LIMIT) {
+        unsigned batch = count - offset;
+        if (batch > PREFETCH_LIMIT)
+            batch = PREFETCH_LIMIT;
+        struct timespec clock_now;
+        if (started && clock_gettime(CLOCK_MONOTONIC, &clock_now) == 0) {
+            unsigned long long now = (unsigned long long)clock_now.tv_sec * 1000 +
+                                     (unsigned long long)clock_now.tv_nsec / 1000000;
+            if (now - started >= PREFETCH_DEADLINE_MS)
+                break;
+        }
+        CURLM *multi = curl_multi_init();
+        if (!multi)
+            break;
+        struct prefetch_item items[PREFETCH_LIMIT];
+        memset(items, 0, sizeof(items));
+        unsigned active = 0;
+        for (unsigned i = 0; i < batch; ++i) {
+            struct prefetch_item *item = &items[active];
+            if (resolve_page_link(document, urls[offset + i], item->url, sizeof(item->url)))
+                continue;
+            if (cache_contains(item->url) || block_contains(item->url))
+                continue;
+            CURL *easy = curl_easy_init();
+            if (!easy)
+                continue;
+            item->easy = easy;
+            item->response.page = &item->page;
+            item->response.limit = 1024 * 1024;
+            item->response.allow_video_file = false;
+            item->response.downloaded = NULL;
+            CURLcode status = configure_easy(easy, item->url, ca_file, REQUEST_IMAGE, &item->page,
+                                             &item->response, item->details, &item->headers);
+            if (status != CURLE_OK) {
+                curl_easy_cleanup(easy);
+                item->easy = NULL;
+                curl_slist_free_all(item->headers);
+                item->headers = NULL;
+                continue;
+            }
+            curl_easy_setopt(easy, CURLOPT_REFERER, document);
+            if (curl_multi_add_handle(multi, easy) != CURLM_OK) {
+                curl_easy_cleanup(easy);
+                item->easy = NULL;
+                curl_slist_free_all(item->headers);
+                item->headers = NULL;
+                continue;
+            }
+            ++active;
+        }
+        if (!active) {
+            curl_multi_cleanup(multi);
+            continue;
+        }
+
+        int running = 0;
+        curl_multi_perform(multi, &running);
+        /* Wait until the batch really finishes or the page deadline hits.
+         * The old fixed 3 s budget abandoned slow transfers: the cache stayed
+         * empty and layout then re-fetched everything synchronously. */
+        while (running) {
+            struct timespec wait_now;
+            if (started && clock_gettime(CLOCK_MONOTONIC, &wait_now) == 0) {
+                unsigned long long now = (unsigned long long)wait_now.tv_sec * 1000 +
+                                         (unsigned long long)wait_now.tv_nsec / 1000000;
+                if (now - started >= PREFETCH_DEADLINE_MS)
+                    break;
+            }
+            int descriptors = 0;
+            if (curl_multi_poll(multi, NULL, 0, 200, &descriptors) != CURLM_OK)
+                break;
+            curl_multi_perform(multi, &running);
+        }
+
+        int remaining = 0;
+        CURLMsg *message;
+        while ((message = curl_multi_info_read(multi, &remaining))) {
+            if (message->msg != CURLMSG_DONE)
+                continue;
+            for (unsigned i = 0; i < active; ++i)
+                if (items[i].easy == message->easy_handle) {
+                    items[i].result = message->data.result;
+                    items[i].ok = true;
+                    break;
+                }
+        }
+
+        for (unsigned i = 0; i < active; ++i) {
+            struct prefetch_item *item = &items[i];
+            if (!item->easy)
+                continue;
+            long code = 0;
+            curl_easy_getinfo(item->easy, CURLINFO_RESPONSE_CODE, &code);
+            bool usable = item->ok && item->result == CURLE_OK && code == 200 && item->page.body &&
+                          item->page.size && sniff_image(item->page.body, item->page.size);
+            if (usable) {
+                cache_store(item->url, item->page.body, item->page.size);
+                ++prefetch_stored;
+            } else if (!item->ok || item->result != CURLE_OK) {
+                /* Timeout or connection trouble: retrying is still worth it,
+                 * so this is deliberately not added to the block list. */
+                ++prefetch_incomplete;
+            } else if (code != 200) {
+                block_add(item->url);
+                ++prefetch_http_bad;
+            } else {
+                block_add(item->url);
+                ++prefetch_body_bad;
+            }
+            free_page(&item->page);
+            curl_multi_remove_handle(multi, item->easy);
+            curl_easy_cleanup(item->easy);
+            curl_slist_free_all(item->headers);
+        }
+        curl_multi_cleanup(multi);
+    }
+}
+
+void transport_prefetch_report(unsigned *stored, unsigned *incomplete,
+                               unsigned *http_bad, unsigned *body_bad)
+{
+    pthread_mutex_lock(&cache_lock);
+    if (stored)
+        *stored = prefetch_stored;
+    if (incomplete)
+        *incomplete = prefetch_incomplete;
+    if (http_bad)
+        *http_bad = prefetch_http_bad;
+    if (body_bad)
+        *body_bad = prefetch_body_bad;
+    pthread_mutex_unlock(&cache_lock);
+}
+
+/* --- Анти-бот страницы, которым нужен JavaScript ------------------------- */
+
+static int gate_post(const char *url, const char *ca_file, const char *referer, const char *body,
+                     enum request_kind kind, struct page *page, char *details, size_t details_size)
+{
+    struct response_body response;
+    struct curl_slist *headers = NULL;
+    CURL *curl = curl_easy_init();
+    if (!curl || details_size < CURL_ERROR_SIZE)
+        return 1;
+    memset(page, 0, sizeof(*page));
+    memset(details, 0, details_size);
+    response.page = page;
+    response.limit = 256 * 1024;
+    response.allow_video_file = false;
+    response.downloaded = NULL;
+    CURLcode status = configure_easy(curl, url, ca_file, kind, page, &response, details, &headers);
+    if (status == CURLE_OK) {
+        curl_easy_setopt(curl, CURLOPT_REFERER, referer);
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body ? body : "");
+        status = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &page->status);
+    }
+    if (headers)
+        curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return status == CURLE_OK && page->status == 200 && page->body && page->size ? 0 : 1;
+}
+
+/* Проходит pspx-подобную «Security Check»: POST /_gate_init -> подбор nonce под
+ * sha256(token:nonce) -> POST /_gate_challenge.  После 0 страница пригодна для
+ * повторного запроса. */
+int transport_gate_solve(const char *url, const char *ca_file, char *error, size_t error_size)
+{
+    enum { GATE_MIN_DELAY_MS = 5200 };
+    char origin[BROWSER_URL_BYTES], endpoint[BROWSER_URL_BYTES];
+    char body[GATE_FIELD_MAX * 3];
+    char details[CURL_ERROR_SIZE];
+    char token[GATE_FIELD_MAX] = "", ts_value[GATE_FIELD_MAX] = "", nonce[24] = "";
+    struct page init, answer;
+    error[0] = 0;
+    if (!url || gate_origin(url, origin, sizeof(origin))) {
+        snprintf(error, error_size, "Bad gate address.");
+        return 1;
+    }
+    unsigned long long started = gate_now_ms();
+    snprintf(endpoint, sizeof(endpoint), "%s/_gate_init", origin);
+    if (gate_post(endpoint, ca_file, url, NULL, REQUEST_GATE_INIT, &init,
+                  details, sizeof(details))) {
+        snprintf(error, error_size, "gate init: %s", details[0] ? details : "no answer");
+        free_page(&init);
+        return 1;
+    }
+    if (!gate_json_text(init.body, init.size, "token", token, sizeof(token)) ||
+        !gate_json_text(init.body, init.size, "ts", ts_value, sizeof(ts_value))) {
+        snprintf(error, error_size, "gate init: no token/ts in %zu bytes", init.size);
+        free_page(&init);
+        return 1;
+    }
+    free_page(&init);
+    if (!gate_find_nonce(token, nonce, sizeof(nonce))) {
+        snprintf(error, error_size, "gate: proof of work not solved");
+        return 1;
+    }
+    /* Страница ждёт не менее minDelay между init и challenge. */
+    if (gate_now_ms() - started < GATE_MIN_DELAY_MS)
+        gate_pause_ms(GATE_MIN_DELAY_MS - (gate_now_ms() - started));
+    snprintf(body, sizeof(body), "token=%s&ts=%s&nonce=%s", token, ts_value, nonce);
+    snprintf(endpoint, sizeof(endpoint), "%s/_gate_challenge", origin);
+    if (gate_post(endpoint, ca_file, url, body, REQUEST_GATE_CHALLENGE, &answer,
+                  details, sizeof(details))) {
+        snprintf(error, error_size, "gate challenge: HTTP %ld", answer.status);
+        free_page(&answer);
+        return 1;
+    }
+    free_page(&answer);
+    return 0;
+}
+
+static bool append_form_component(char **out, const char *end, const char *text, char delimiter)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    while (*text) {
+        unsigned char c = (unsigned char)*text++;
+        bool plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9') || c == '*' || c == '-' || c == '.' || c == '_';
+        if (end - *out < (plain || c == ' ' ? 1 : 3))
+            return false;
+        if (plain || c == ' ') {
+            *(*out)++ = plain ? (char)c : '+';
+        } else {
+            *(*out)++ = '%';
+            *(*out)++ = hex[c >> 4];
+            *(*out)++ = hex[c & 15];
+        }
+    }
+    if (*out == end)
+        return false;
+    *(*out)++ = delimiter;
+    return true;
+}
+
+int browser_form_url(const char *document, const char *base, const struct browser_form *form,
+                     const char *value, char *url, size_t capacity)
+{
+    char request[BROWSER_URL_BYTES], origin[BROWSER_URL_BYTES];
+    if (!form->name[0] || !*value || form->hidden_count > FORM_HIDDEN_LIMIT ||
+        normalize_page_url(document, origin, sizeof(origin)))
+        return 1;
+    if (form->action[0]) {
+        char base_url[BROWSER_URL_BYTES];
+        if (!base[0] || resolve_page_link(origin, base, base_url, sizeof(base_url)))
+            strcpy(base_url, origin);
+        if (resolve_page_link(base_url, form->action, request, sizeof(request)))
+            return 1;
+    } else {
+        strcpy(request, origin);
+    }
+
+    size_t prefix = strcspn(request, "?#");
+    char *next = request + prefix;
+    const char *end = request + sizeof(request);
+    if (end - next < 2)
+        return 1;
+    *next++ = '?';
+    if (!append_form_component(&next, end, form->name, '=') ||
+        !append_form_component(&next, end, value, '&'))
+        return 1;
+    for (size_t i = 0; i < form->hidden_count; ++i) {
+        const struct form_field *field = &form->hidden[i];
+        if (!append_form_component(&next, end, field->name, '=') ||
+            !append_form_component(&next, end, field->value, '&'))
+            return 1;
+    }
+    *--next = 0;
+    if ((size_t)(next - request) >= capacity)
+        return 1;
+    strcpy(url, request);
+    return 0;
+}
+
+void free_page(struct page *page)
+{
+    if (page->video_file) {
+        fclose(page->video_file);
+        if (page->video_path[0])
+            remove(page->video_path);
+    }
+    free(page->body);
+    *page = (struct page){0};
+}
