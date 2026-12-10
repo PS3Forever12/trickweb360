@@ -57,8 +57,17 @@ static bool parse_playlist(const struct page *playlist, struct hls_source *sourc
             const char *codecs = strstr(line + 18, "CODECS=\"");
             if (codecs && codecs < line + length) {
                 const char *codec_end = memchr(codecs + 8, '"', (size_t)(line + length - codecs - 8));
-                const char *h264 = strstr(codecs + 8, "avc1.42");
-                if (!codec_end || !h264 || h264 >= codec_end)
+                /* Test71: декодер — FFmpeg, поэтому Baseline/Main/High все годятся.
+                 * Профиль — два hex-символа после "avc1.": 42, 4d/4f, 64/6f. */
+                const char *h264 = strstr(codecs + 8, "avc1.");
+                bool allowed_profile = false;
+                if (h264 && h264 < codec_end && h264 + 7 <= codec_end) {
+                    const char *p = h264 + 5;               /* два symbolа профиля */
+                    char low = (char)(p[1] | 0x20);
+                    allowed_profile = (p[0] == '4' && (low == '2' || low == 'd' || low == 'f')) ||
+                                      (p[0] == '6' && (low == '4' || low == '6' || low == '8' || low == '9'));
+                }
+                if (!codec_end || !h264 || h264 >= codec_end || !allowed_profile)
                     rate = 0;
             }
         } else if (!strncmp(line, "#EXT-X-MAP:URI=\"", 16)) {
@@ -187,12 +196,19 @@ static bool remux(struct hls_source *source, FILE *file, char *error, size_t err
     int video = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     int audio = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, video, NULL, 0);
     const AVCodecParameters *vp = video >= 0 ? input->streams[video]->codecpar : NULL;
-    bool baseline = vp && (vp->profile == AV_PROFILE_H264_BASELINE ||
-                           vp->profile == AV_PROFILE_H264_CONSTRAINED_BASELINE ||
-                           (vp->extradata_size >= 4 && vp->extradata[0] == 1 && vp->extradata[1] == 66));
-    if (!vp || vp->codec_id != AV_CODEC_ID_H264 || !baseline ||
+    /* Test71: ffmpeg-декдер принимает High profile, так что Baseline больше не
+     * единственно возможный; границы размера оставлены как у h264bsd-пути. */
+    bool profile_ok = vp && (vp->profile == AV_PROFILE_UNKNOWN ||
+                             vp->profile == AV_PROFILE_H264_BASELINE ||
+                             vp->profile == AV_PROFILE_H264_CONSTRAINED_BASELINE ||
+                             vp->profile == AV_PROFILE_H264_MAIN ||
+                             vp->profile == AV_PROFILE_H264_HIGH ||
+                             vp->profile == AV_PROFILE_H264_HIGH_10 ||
+                             (vp->extradata_size >= 4 && vp->extradata[1] >= 0x42 &&
+                              vp->extradata[1] <= 0x6f));
+    if (!vp || vp->codec_id != AV_CODEC_ID_H264 || !profile_ok ||
         vp->width < 1 || vp->height < 1 || vp->width > 1280 || vp->height > 720) {
-        snprintf(error, error_size, "HLS requires H.264 Baseline up to 720p.");
+        snprintf(error, error_size, "HLS needs H.264 Baseline/Main/High up to 1280 x 720.");
         goto done;
     }
     if (audio >= 0) {

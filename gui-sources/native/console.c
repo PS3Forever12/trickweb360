@@ -970,7 +970,7 @@ static void *navigate(void *context)
             video_range_close(range);
         snprintf(nav->result, sizeof(nav->result), "%s", nav->video ?
                  "HTTP range MP4. Start: pause (video only)." :
-                 "Streaming requires H.264 Baseline MP4 and a server with byte ranges and ETag.");
+                 "Streaming needs an H.264 MP4 (Baseline or High) and a server with byte ranges and ETag.");
         goto copy_address;
     }
 #endif
@@ -1108,7 +1108,7 @@ static void *navigate(void *context)
             }
             snprintf(nav->result, sizeof(nav->result), "%s", nav->video ?
                      (browser_video_has_audio(nav->video) ? "MP4 / AAC. Start: pause." : "MP4 / H.264. Start: pause (video only).") :
-                     "Unsupported MP4. Use H.264 Baseline up to 1280 x 720.");
+                     "Unsupported MP4. H.264 up to 1280 x 720, Baseline or High.");
             free_page(&page);
             goto copy_address;
         }
@@ -2077,9 +2077,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
     uint64_t image_hint_until = 0;
     char page_hint[96] = {0};
     uint64_t page_hint_until = 0;
-    /* Test70: вместо очереди — отмена текущей навигации и один «pending»
-     * адрес: как только поток освободится, по нему сразу стартует навигация. */
-    char pending_url[BROWSER_URL_BYTES] = {0};
+    /* Test71: никакой «загрузки вне страницы».  Пока поток навигации жив,
+     * новая страница не стартует и ничего не запоминается: A/B только отменяют
+     * текущую загрузку, а следующий заход — исключительно по воле пользователя. */
     bool clear_image_frame = false;
     size_t selection = 0, key = 0;
     bool diagnostics = true, working = false, link_error = false;
@@ -2107,18 +2107,6 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
 
     /* Test50: no page loads until the user picks a home item. */
 
-#define APPLY_PENDING_NAVIGATION()                                                    \
-    do {                                                                              \
-        if (!working && !atomic_load(&nav->alive) && pending_url[0]) {                \
-            snprintf(screen_url, sizeof(screen_url), "%s", pending_url);              \
-            pending_url[0] = 0;                                                       \
-            media_image_pending = false;                                              \
-            screen = SCREEN_BROWSER;                                                  \
-            screen_submit = true;                                                     \
-            xsdk_log_write("input: pending navigation starts url=%s", screen_url);    \
-        }                                                                             \
-    } while (0)
-
     for (;;) {
         if (working && atomic_load(&nav->done)) {
             pthread_join(worker, NULL);
@@ -2131,7 +2119,6 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 site_pending = false;
                 working = false;
                 xsdk_log_write("navigation: cancelled by B, results discarded");
-                APPLY_PENDING_NAVIGATION();
                 continue;
             }
             toolbar = ADDRESS;
@@ -2177,7 +2164,6 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 site_pending = false;
             }
         }
-        APPLY_PENDING_NAVIGATION();
 
         INPUT_STATE input = {0};
         XamInputGetState(0, 0, &input);
@@ -2314,6 +2300,8 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 if (working) {
                     atomic_store(&nav->cancel, true);
                     atomic_store(&layout_abort, true);
+                    snprintf(page_hint, sizeof(page_hint), "Cancelling...  the page stays until it stops");
+                    page_hint_until = monotonic_ms() + 2500;
                     xsdk_log_write("input: B cancels the running navigation");
                 }
                 bool was_image_viewer = panel == IMAGE_FULL;
@@ -2711,21 +2699,25 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             scroll.top = tab->top;
             pressed = 0;
         }
-        if (submit && atomic_load(&nav->alive)) {
-            /* Test70: навигация уже выполняется в своём потоке.  Запуск второго
-             * потока на тот же nav портил память (два автора у nav->layout,
-             * nav->image, page).  Поэтому: отменить текущую, запомнить цель и
-             * стартовать сразу, как только поток освободится. */
-            snprintf(pending_url, sizeof(pending_url), "%s", nav->url);
-            atomic_store(&nav->cancel, true);
-            atomic_store(&layout_abort, true);
-            working = true;
-            submit = false;
-            screen_submit = false;
-            xsdk_log_write("input: A during load -> cancel, pending url=%s", pending_url);
+        if (submit) {
+            /* Test71: воркер навигации один на все вкладки, поэтому занятие
+             * считается по всем tab->nav.alive.  Второй поток поверх живого
+             * портит nav->layout/nav->image, а «pending» превращался в загрузку,
+             * которую нельзя ни отменить, ни увидеть.  Только отмена. */
+            bool worker_busy = atomic_load(&nav->alive);
+            for (unsigned i = 0; i < TAB_LIMIT && !worker_busy; ++i)
+                worker_busy = atomic_load(&tabs[i].nav.alive);
+            if (worker_busy) {
+                atomic_store(&nav->cancel, true);
+                atomic_store(&layout_abort, true);
+                submit = false;
+                screen_submit = false;
+                snprintf(page_hint, sizeof(page_hint), "Stopping the current load...  press A again");
+                page_hint_until = monotonic_ms() + 2500;
+                xsdk_log_write("input: navigation refused, worker still busy url=%s", nav->url);
+            }
         }
         if (submit) {
-            pending_url[0] = 0;
             nav->edit = edit;
             nav->form_edit = edit && action == SEARCH_PAGE;
             pending = action;
@@ -2886,12 +2878,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             else if (screen == SCREEN_SITE)
                 site_screen_draw(width, height);
             /* Test68: видно, почему страница ещё не открылась. */
-            if (working || pending_url[0]) {
+            if (working) {
                 char status[BROWSER_URL_BYTES + 64];
-                if (pending_url[0])
-                    snprintf(status, sizeof(status), "Opening next: %s", pending_url);
-                else
-                    snprintf(status, sizeof(status), "Loading: %s  (B cancels, A opens another)", nav->url);
+                snprintf(status, sizeof(status), "Loading: %s  (B cancels)", nav->url);
                 xsdk_text_draw(PAGE_MARGIN, (int32_t)height - PAGE_FOOTER - 6, 1, 0xFFFFDE77, status);
             }
             xsdk_gpu_resolve(address, width, height, 0xFF101722);

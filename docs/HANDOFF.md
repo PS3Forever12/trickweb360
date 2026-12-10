@@ -4,12 +4,15 @@
 
 ## Состояние на момент передачи
 
-- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test70-cancel-fix`
-  (`default.xex` 11 399 168 байт, sha256 `455c46a1b3a6982bed8572bc6caa5420c0a859a15d11d312c6e35c77ca0fe095`)
+- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test71-ffmpeg-css`
+  (`default.xex` 11 296 768 байт, sha256 `85ba45863f2748035578d82fa9f8854aaebff1d90f318943b81cbf878ae13fdc`)
+  Внутри: H.264 через FFmpeg (Baseline/Main/High) без правки `video_mp4.c`; санитайзер CSS
+  (настоящая причина 60–90 с на MDN); лимит CSS 18 файлов/1 МБ; ОЧЕРЕДЬ A УДАЛЕНА
+  (A во время загрузки = отмена); verbatim-стек в pruner; HLS принимает Main/High
 - Публичное зеркало: https://github.com/PS3Forever12/trickweb360 (`main`, включает
-  `release/Test70-cancel-fix/`); ссылки для нейросетей — `docs/ONLINE.md`
+  `release/Test71-ffmpeg-css/`); ссылки для нейросетей — `docs/ONLINE.md`
 - Цепочка последних сборок: Test65-links → Test66-visual-libs → Test67-quickjs018 →
-  Test68-a-queue → Test69-speed-images → **Test70-cancel-fix** (все лежат в
+  Test68-a-queue → Test69-speed-images → Test70-cancel-fix → **Test71-ffmpeg-css** (все лежат в
   `/mnt/d/1/XB360-WEB-RELEASE/`, отчёты в `docs/reports/`)
 - Артефакт сборки: `build-release/TrickWeb360.xex` (тот же, что в релизе)
 - Все vendored-исходники уже внутри репозитория: `deps/{plutosvg,plutovg,woff2,zlib-ng,opus,sheenbidi,harfbuzz,libnsgif,libnsbmp}`
@@ -62,7 +65,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 
 ## Очередь задач (порядок предлагаю такой)
 
-1. Test71-video — FFmpeg H.264 (см. п.1 выше)
+1. Test72-webm — минимальный EBML-демукс + libopus (звук из `.webm`)
 2. Test72-webm — минимальный EBML-демукс + libopus (звук из `.webm`)
 3. Test73-bidi — SheenBidi (смешанный RTL/LTR) + ICO через `ico_collection_*` из libnsbmp
 4. Скорость, остаток — prune невидимых веток DOM, кэш разобранных стилей/DOM,

@@ -45,6 +45,7 @@ extern "C" void browser_layout_set_logger(browser_layout_logger logger)
 }
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
+#include "markup_prune.h"
 
 #ifdef XB360_WOFF2
 #include "woff2/decode.h"
@@ -430,6 +431,9 @@ struct browser_layout final : litehtml::document_container {
     size_t css_bytes = 0;
     unsigned css_skipped = 0;
     unsigned css_budget_logged = 0;
+    /* Test71: MDN подключает 17 маленьких файлов (478…25163 байт).  Предел 6
+     * обрезал страницу-layout и sidebar, поэтому вёрстка разваливалась. */
+    enum { CSS_FILE_LIMIT = 18, CSS_BYTE_LIMIT = 1024 * 1024 };
     bool deadline_armed = false;
     void arm_deadline() {
         if (!deadline_armed) {
@@ -991,12 +995,12 @@ struct browser_layout final : litehtml::document_container {
     {
         if (!load)
             return;
-        /* Границы CSS: 6 файлов и 512 КБ суммарно.  Без них страница уровня MDN
+        /* Границы CSS: 12 файлов и 1 МБ суммарно.  Без них страница уровня MDN
          * с 17 ссылками на стили не заканчивает парс: на x86 её разбор занимает
          * 170 мс, а на Xenon это ×22.  Временного лимита больше нет: нормальная
          * страница выбирает стили за сотню миллисекунд, а 5 секунд отсчёта от
          * конструктора съедали весь бюджет до первой загрузки (Test69: applied=0). */
-        if (stylesheet_count >= 6 || css_bytes >= 512 * 1024) {
+        if (stylesheet_count >= CSS_FILE_LIMIT || css_bytes >= CSS_BYTE_LIMIT) {
             /* litehtml зовёт import_css для каждого @import: habr даёт 53 вызова,
              * поэтому сообщение о границе бюджета пишем один раз. */
             ++css_skipped;
@@ -1018,7 +1022,16 @@ struct browser_layout final : litehtml::document_container {
             ++stylesheet_count;
             css_bytes += size;
             css_base = absolute;
-            text.assign(css.get(), size);
+            /* Test71: см. markup_css_sanitize — полифиллы @supports/:root * с
+             * --переменными умножали время парса на MDN в 7 раз. */
+            size_t clean_size = 0;
+            char *cleaned = markup_css_sanitize(css.get(), size, &clean_size);
+            if (cleaned) {
+                text.assign(cleaned, clean_size);
+                std::free(cleaned);
+            } else {
+                text.assign(css.get(), size);
+            }
             collect_font_faces(text, absolute);
             layout_log("layout: css fetch=%u ms bytes=%zu total=%zu href=%s",
                        fetch_ms, size, css_bytes, absolute);

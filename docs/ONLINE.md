@@ -9,11 +9,11 @@
 | правила, структура, состояние проекта, очередь задач | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/AGENTS.md |
 | что не закончено и первые команды после подключения | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/docs/HANDOFF.md |
 | как подключить агента (Codex/Claude/Gemini) | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/docs/AGENT-SETUP.md |
-| история сборок Test55…Test70 | https://github.com/PS3Forever12/trickweb360/tree/main/docs/reports |
+| история сборок Test55…Test71 | https://github.com/PS3Forever12/trickweb360/tree/main/docs/reports |
 | стратегию развития | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/docs/reports/%D1%81%D1%82%D1%80%D0%B0%D1%82%D0%B5%D0%B3%D0%B8%D1%8F_%D1%80%D0%B0%D0%B7%D0%B2%D0%B8%D1%82%D0%B8%D1%8F_%D0%B1%D1%80%D0%B0%D1%83%D0%B7%D0%B5%D1%80%D0%B0.md |
 | код | https://github.com/PS3Forever12/trickweb360/tree/main/gui-sources/native |
 | сборка/зависимости | https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/scripts/configure-release.sh , https://raw.githubusercontent.com/PS3Forever12/trickweb360/main/scripts/deps.tsv |
-| готовый XEX последнего теста | https://github.com/PS3Forever12/trickweb360/tree/main/release |
+| готовый XEX последнего теста | https://github.com/PS3Forever12/trickweb360/tree/main/release/Test71-ffmpeg-css |
 
 В git намеренно не входят (восстанавливаются скриптами): `deps/`, `xenon-libs/`,
 `xsdk-gcc/`, `toolchain-work/`, `build-release/`, `bin/`, `*.bak-*`.

@@ -15,7 +15,7 @@
 ## 0b. Публичное зеркало
 
 Репозиторий на GitHub: **https://github.com/PS3Forever12/trickweb360** (ветка `main`,
-публичный). Там же `release/Test70-cancel-fix/` с готовым XEX и шрифтами.
+публичный). Там же `release/Test71-ffmpeg-css/` с готовым XEX и шрифтами.
 Ссылки для нейросетей и способ перезаливки — `docs/ONLINE.md`. В git не входят
 `deps/`, `xenon-libs/`, `xsdk-gcc/`, `toolchain-work/`, `build-release/` — они
 восстанавливаются скриптами из `scripts/`.
@@ -80,7 +80,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 6. Если поведение меняешь в кнопках — обязательно добавляй строки в лог (`xsdk_log_write`),
    иначе по логу с консоли невозможно понять, что произошло.
 
-## 4. Текущее состояние (Test70-cancel-fix — это `latest`)
+## 4. Текущее состояние (Test71-ffmpeg-css — это `latest`)
 
 | тест | что внутри | sha256 |
 |---|---|---|
@@ -92,9 +92,28 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 | Test67-quickjs018 | + QuickJS-NG 0.11.0 → **0.18.0** | `511e0caed0e31c02…` |
 | Test68-a-queue | A во время загрузки не молчит (очередь), B обрывает сетевые запросы layout | `b200179dfdd73116…` |
 | Test69-speed-images | `markup_prune.c` (−19…−47 % байт, −17…−24 % парса), кэш глифов (скролл ×1,4–2,4), стек навигации 4 МБ, GIF через libnsgif и BMP через libnsbmp | `63eba5c7bdab2e2d…` |
-| **Test70-cancel-fix** | отмена вместо очереди A (+ запрет второго потока на тот же `nav`, флаг ставится до `pthread_create`), честный `parse_ms`, `css_deadline` удалён, memguard без потолка 2 МБ | `455c46a1b3a6982b…` |
+| Test70-cancel-fix | отмена вместо очереди A (+ запрет второго потока на тот же `nav`, флаг ставится до `pthread_create`), честный `parse_ms`, `css_deadline` удалён, memguard без потолка 2 МБ | `455c46a1b3a6982b…` |
+| **Test71-ffmpeg-css** | H.264 через FFmpeg (Baseline/Main/High) поверх API h264bsd без правки `video_mp4.c`; санитайзер CSS `markup_css_sanitize()` (MDN: parse 1043→305 мс на x86); лимит CSS 18 файлов/1 МБ; очередь A удалена совсем (A = отмена); verbatim-стек в pruner; HLS принимает Main/High | `85ba45863f274803…` |
 
 Размер XEX вырос 9,11 МБ → 11,35 МБ (PlutoVG + HarfBuzz + WOFF2). 211 проверенных страниц образа.
+
+## 4b. Три вещи, которые реально решают в Test71
+
+1. **Причина «MDN не открывается» — CSS, а не сеть и не парс gumbo сам по себе.**
+   `styles-global.css` MDN и `load.php` вики содержат polyfill `light-dark()`:
+   `@supports … { :root *{ --x: var(…) } }`. litehtml не поддерживает `@supports` и
+   custom properties, но применяет правила к каждому узлу → парс вырастает в 7 раз
+   (x86: 120 мс без CSS → 1043 мс с CSS). На Xenon это 60–90 с, и прервать парс извне
+   нельзя. Лечит `markup_css_sanitize()` в `markup_prune.c` (см. ниже), вызывается из
+   `browser_layout::import_css()` перед отдачей текста litehtml.
+2. **`markup_css_sanitize(css, length, &out_size)`** — выбрасывает `@supports/@property/@keyframes/@counter-style/@font-palette-values/@font-feature-values`,
+   разворачивает `@layer/@container/@scope`, убирает объявления `--имя: …`. Возвращает
+   NULL, если менять нечего. Проверка баланса `{}` и отсутствия `@supports`: `tools/css_check.c`.
+3. **H.264 через FFmpeg** — `gui-sources/native/h264_ffmpeg/{h264bsd_decoder.h,h264bsd_ffmpeg.c}`:
+   API h264bsd один в один (Annex-B на вход, YUV420 packed «Y|U|V» со stride=MB×16 на выход,
+   размеры в макроблоках, коды `H264BSD_RDY/PIC_RDY/ERROR`), внутри — libavcodec.
+   Включается `-DXB360_H264_FFMPEG=ON` (стоит в `scripts/configure-release.sh`);
+   с `OFF` — прежний h264bsd. `video_mp4.c` не редактирован ни в том, ни в другом случае.
 
 ## 5. Как устроены ключевые места
 
@@ -118,7 +137,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
   `<a href>` / `<img src>` по родительским элементам, затем сетка смещений (Test65).
 - **Парс/графика** — `layout_litehtml.cpp`: `browser_layout_open_viewport()` (дедлайны:
   `hard_stop` 20 с, `resource_deadline` 8 с (взводится `arm_deadline()` при первом запросе
-  ресурса), лимиты CSS: 6 файлов и 512 КБ — временнóго `css_deadline` больше нет (Test70),
+  ресурса), лимиты CSS: 18 файлов и 1 МБ (Test71; раньше 6/512 КБ — из-за чего MDN был без стилей) — временнóго `css_deadline` больше нет (Test70),
   `page_limit` — см. memguard ниже,
   стадии логируются как `layout: parse/render/canvas/paint ms=…`.
 - **Очистка разметки** — `markup_prune.c/h` (Test69). Вызывается из `html_preprocess()`
@@ -181,6 +200,15 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 - Хост-инструменты для замеров: `tools/host_count.cpp` (время layout), `tools/host_scroll.*`
   (перерисовка при скролле), `tools/prune_host.c` (байты prune), `tools/host_render.cpp`
   (PNG для визуальной проверки), скрипты `tools/measure-*.sh`.
+
+## 6c. Что чинилось в Test71 (по логу Test70)
+
+| симптом | причина | фикс |
+|---|---|---|
+| A ждала очереди, «загрузка вне страницы» | `pending_url` + `APPLY_PENDING_NAVIGATION` | очередь удалена; submit проверяет `alive` по всем вкладкам: занято → отмена + `input: navigation refused, worker still busy` |
+| MDN не открывался 60–90 с | polyfill `@supports … :root * { --x: var(…) }` в styles-global.css: правила применялись к каждому узлу, парс ×7 | `markup_css_sanitize()` в `markup_prune.c`, вызов из `import_css()`; лимит CSS поднят до 18 файлов/1 МБ |
+| ролики High profile = «Unsupported MP4» | h264bsd умеет только Baseline/CAVLC | `gui-sources/native/h264_ffmpeg/` — прослойка с API h264bsd поверх libavcodec, `-DXB360_H264_FFMPEG=ON`; `video_mp4.c` не тронут |
+| `<pre><code>` терял переносы | pruner гасил verbatim-флаг на `</code>` | стек verbatim-имён `verbatim_push/verbatim_pop` |
 
 ## 6b. Что чинилось в Test70 (по логу Test69)
 

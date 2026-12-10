@@ -1,9 +1,144 @@
 #include "markup_prune.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+/* ════════════════════════ Test71: санитайзер CSS ════════════════════════ */
+
+static size_t css_block_end(const char *text, size_t length, size_t at)
+{
+    size_t brace = at;
+    while (brace < length && text[brace] != '{')
+        ++brace;
+    if (brace >= length)
+        return length;
+    size_t depth = 1, k = brace + 1;
+    while (k < length && depth) {
+        if (text[k] == '{')
+            ++depth;
+        else if (text[k] == '}')
+            --depth;
+        ++k;
+    }
+    return k;
+}
+
+static bool css_at_here(const char *text, size_t length, size_t at, const char *name)
+{
+    size_t want = strlen(name);
+    if (at + want > length || memcmp(text + at, name, want))
+        return false;
+    char next = at + want < length ? text[at + want] : ';';
+    return next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '{' || next == ';';
+}
+
+/* drop_contents = true: выбросить блок целиком; false: развернуть (содержимое
+ * остаётся правилами верхнего уровня).  text — изменяемый буфер с нулём на конце. */
+static void css_transform_at(char *text, size_t *length, const char *name, bool drop_contents)
+{
+    size_t size = *length, out = 0, at = 0;
+    while (at < size) {
+        if (text[at] == '@' && css_at_here(text, size, at + 1, name)) {
+            size_t end = css_block_end(text, size, at);
+            if (drop_contents) {
+                at = end;
+                continue;
+            }
+            size_t brace = at;
+            while (brace < size && text[brace] != '{')
+                ++brace;
+            if (brace >= size) {
+                at = end;
+                continue;
+            }
+            memcpy(text + out, text + at, brace - at);
+            out += brace - at;
+            text[out++] = ' ';
+            size_t inner = end - brace - 2;          /* без '{' и '}' */
+            memmove(text + out, text + brace + 1, inner);
+            out += inner;
+            text[out++] = ' ';
+            at = end;
+            continue;
+        }
+        text[out++] = text[at++];
+    }
+    text[out] = 0;
+    *length = out;
+}
+
+/* Объявления `--имя: значение;` litehtml не вычисляет, но правила с ними
+ * перебирают всё дерево. */
+static void css_strip_custom_properties(char *text, size_t *length)
+{
+    size_t size = *length, out = 0, at = 0;
+    while (at < size) {
+        bool start = text[at] == '-' && at + 1 < size && text[at + 1] == '-';
+        if (start) {
+            char before = out ? text[out - 1] : ';';
+            if (before == '{' || before == ';' || isspace((unsigned char)before)) {
+                while (out && isspace((unsigned char)text[out - 1]))
+                    --out;
+                size_t end = at;
+                while (end < size && text[end] != ';' && text[end] != '}')
+                    ++end;
+                at = end < size && text[end] == ';' ? end + 1 : end;
+                continue;
+            }
+        }
+        text[out++] = text[at++];
+    }
+    text[out] = 0;
+    *length = out;
+}
+
+char *markup_css_sanitize(const char *css, size_t length, size_t *out_size)
+{
+    if (!css || length < 64)
+        return NULL;
+    const char *marker = strstr(css, "@supports");
+    const char *marker2 = strstr(css, "@layer");
+    const char *marker3 = strstr(css, "--");
+    if (!marker && !marker2 && !marker3)
+        return NULL;
+    char *work = malloc(length + 1);
+    if (!work)
+        return NULL;
+    memcpy(work, css, length);
+    work[length] = 0;
+    size_t size = length;
+
+    static const char *const dropped[] = {
+        "@supports", "@property", "@counter-style", "@keyframes",
+        "@font-palette-values", "@font-feature-values"
+    };
+    static const char *const unwrapped[] = { "@layer", "@container", "@scope" };
+    for (size_t i = 0; i < sizeof(dropped) / sizeof(*dropped); ++i) {
+        /* имена без '@' — css_transform_at сам проверяет '@' перед именем */
+        css_transform_at(work, &size, dropped[i] + 1, true);
+    }
+    for (size_t i = 0; i < sizeof(unwrapped) / sizeof(*unwrapped); ++i)
+        css_transform_at(work, &size, unwrapped[i] + 1, false);
+    css_strip_custom_properties(work, &size);
+
+    /* Странная защита: если съедено больше 7/8 файла, вероятно мы что-то
+     * спутали — оставляем исходный текст, но без @supports. */
+    if (size < length / 8) {
+        memcpy(work, css, length);
+        work[length] = 0;
+        size = length;
+        css_transform_at(work, &size, "supports", true);
+    }
+    if (size + 1024 >= length) {
+        free(work);
+        return NULL;
+    }
+    *out_size = size;
+    return work;
+}
 
 /* Test69: 20-45 % байт современных страниц layout никогда не увидит: <script>,
  * комментарии, on-атрибуты, aria-/data-атрибуты и пустые пробелы.  Всё это
@@ -47,13 +182,37 @@ static bool invisible_element(const char *name, size_t length)
 
 static bool verbatim_element(const char *name, size_t length)
 {
-    /* Пробелы значимы только здесь: в HTML <code>/<kbd>/<samp> whitespace
-     * не сохраняют, а <pre>/<textarea> — сохраняют.  <style> — raw text. */
+    /* Пробелы значимы только здесь: в HTML <code>/<kbd>/<samp> whitespace не
+     * сохраняют, а <pre>/<textarea> сохраняют, <style> — raw text. */
     static const char *const kept[] = {"pre", "textarea", "style"};
     for (size_t i = 0; i < sizeof(kept) / sizeof(*kept); ++i)
         if (token_equals(name, length, kept[i]))
             return true;
     return false;
+}
+
+/* Открывает ли тег зону, где текст нельзя трогать?  Копируем имя, чтобы
+ * закрывающий тег сопоставлялся с конкретным открытым. */
+static bool verbatim_push(char stack[8][12], int *depth, const char *name, size_t length)
+{
+    if (!verbatim_element(name, length) || length >= 12 || *depth >= 8)
+        return false;
+    memcpy(stack[*depth], name, length);
+    stack[*depth][length] = 0;
+    ++*depth;
+    return true;
+}
+
+/* </pre> закрывает и незакрытые вложенные <code>/<span> внутри него. */
+static void verbatim_pop(char stack[8][12], int *depth, const char *name, size_t length)
+{
+    if (!*depth)
+        return;
+    while (*depth > 0 &&
+           !token_equals_token(name, length, stack[*depth - 1], strlen(stack[*depth - 1])))
+        --*depth;
+    if (*depth > 0)
+        --*depth;
 }
 
 static bool data_attribute_wanted(const char *name, size_t length)
@@ -193,13 +352,18 @@ char *markup_prune(const char *html, size_t length, size_t *out_size,
     if (!out)
         return NULL;
     size_t written = 0, at = 0;
-    bool verbatim = false;
+    /* Test71: <pre><code>…</code>…</pre> раньше снимал единственный флаг на
+     * </code>, и остаток блока терял переносы строк.  Держим стек открытых
+     * verbatim-тегов. */
+    char verbatim_stack[8][12];
+    int verbatim_depth = 0;
+    memset(verbatim_stack, 0, sizeof(verbatim_stack));
     while (at < length) {
         if (html[at] != '<') {
             if (written + 2 > capacity)
                 goto overflow;
             char c = html[at];
-            if (verbatim) {
+            if (verbatim_depth) {
                 out[written++] = c;
                 ++at;
                 continue;
@@ -246,14 +410,13 @@ char *markup_prune(const char *html, size_t length, size_t *out_size,
         if (written + end + 1 > capacity)
             goto overflow;
         if (closing) {
-            if (verbatim && verbatim_element(html + name_at, name_length))
-                verbatim = false;
+            verbatim_pop(verbatim_stack, &verbatim_depth, html + name_at, name_length);
             memcpy(out + written, html + at, end);
             written += end;
             at += end;
             continue;
         }
-        if (!verbatim && drop_scripts && invisible_element(html + name_at, name_length)) {
+        if (!verbatim_depth && drop_scripts && invisible_element(html + name_at, name_length)) {
             size_t cursor = at + end, stop = length;
             while (cursor + name_length + 2 < length) {
                 if (html[cursor] == '<' && html[cursor + 1] == '/' &&
@@ -268,7 +431,7 @@ char *markup_prune(const char *html, size_t length, size_t *out_size,
             ++stats->scripts;
             continue;
         }
-        if (verbatim) {
+        if (verbatim_depth) {
             memcpy(out + written, html + at, end);
             written += end;
             at += end;
@@ -282,7 +445,7 @@ char *markup_prune(const char *html, size_t length, size_t *out_size,
         } else {
             written += kept;
         }
-        verbatim = verbatim_element(html + name_at, name_length);
+        verbatim_push(verbatim_stack, &verbatim_depth, html + name_at, name_length);
         at += end;
         continue;
     overflow:
