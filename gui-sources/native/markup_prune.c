@@ -304,18 +304,21 @@ static bool data_attribute_wanted(const char *name, size_t length)
 static bool attribute_dropped(const char *name, size_t length)
 {
     if (length > 2 && tolower((unsigned char)name[0]) == 'o' && tolower((unsigned char)name[1]) == 'n')
-        return true;                                   /* onclick=… */
-    if (length > 5 && !strncasecmp(name, "aria-", 5))
-        return true;
+        return true;                                   /* onclick=… — значения огромные, JS всё равно не исполняется */
     if (length > 5 && !strncasecmp(name, "data-", 5))
-        return !data_attribute_wanted(name, length);
+        return !data_attribute_wanted(name, length);   /* data-* бывают мегабайтными JSON-блобами */
+    /* aria-*, slot, part, role, tabindex, popover, inert, contenteditable БОЛЬШЕ не
+     * вырезаются: на них висят селекторы состояний современных сайтов. Пример из
+     * практики (Test78/80): правило MDN
+     *   mdn-dropdown:not([loaded],:focus-within) [slot=dropdown]{display:none}
+     * не совпадало, потому что атрибут slot стирался до парсера, и скрытая панель
+     * (а в вики — оглавление) разворачивалась на весь экран и наезжала на текст. */
     static const char *const junk[] = {
-        "fetchpriority", "decoding", "loading", "integrity", "crossorigin",
-        "referrerpolicy", "tabindex", "translate", "role", "slot", "part",
-        "popover", "inert", "enterkeyhint", "inputmode", "autocapitalize",
-        "autocorrect", "autocomplete", "autofocus", "contenteditable",
+        "fetchpriority", "decoding", "integrity", "crossorigin",
+        "referrerpolicy", "enterkeyhint", "inputmode", "autocapitalize",
+        "autocorrect", "autocomplete", "autofocus",
         "draggable", "spellcheck", "itemscope", "itemtype", "itemprop",
-        "exportparts", "nonce", "ping", "popovertarget", "writingsuggestions",
+        "nonce", "ping", "writingsuggestions",
         "onerror", "onload"
     };
     for (size_t i = 0; i < sizeof(junk) / sizeof(*junk); ++i)

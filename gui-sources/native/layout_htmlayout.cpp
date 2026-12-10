@@ -276,7 +276,7 @@ struct length_ctx {
     float viewport_h = 664.0f;
 };
 
-float resolve_len(const char *value, const length_ctx &ctx, float fallback = 0.0f)
+float resolve_len(const char *value, const length_ctx &ctx, float fallback = 0.0f, bool for_font = false)
 {
     if (!value || !*value)
         return fallback;
@@ -315,7 +315,11 @@ float resolve_len(const char *value, const length_ctx &ctx, float fallback = 0.0
         !std::strcmp(end, "cap") || !std::strcmp(end, "ic"))
         return static_cast<float>(n) * ctx.font * (!std::strcmp(end, "em") ? 1.0f : 0.5f);
     if (!std::strcmp(end, "%"))
-        return static_cast<float>(n) / 100.0f * (ctx.width > 0.0f ? ctx.width : ctx.height);
+        /* Для font-size процент — ОТ НАСЛЕДОВАННОГО КЕГЛЯ (100% = 16, а не ширина
+         * блока!). Ошибка стоила того, что заголовки рисовались в 5-6 раз крупнее
+         * своей строки и наезжали на соседний текст. Для padding/width — от блока. */
+        return static_cast<float>(n) / 100.0f * (for_font ? ctx.font
+                                                          : (ctx.width > 0.0f ? ctx.width : ctx.height));
     if (!std::strcmp(end, "vw")) return static_cast<float>(n) * ctx.viewport_w / 100.0f;
     if (!std::strcmp(end, "vh")) return static_cast<float>(n) * ctx.viewport_h / 100.0f;
     if (!std::strcmp(end, "vmin")) return static_cast<float>(n) *
@@ -884,12 +888,71 @@ struct engine {
     }
 
     /* CSS px → пиксели поверхности */
-    float z(float value) const { return value * zoom; }
+    /* Во время сбора списка координаты остаются в CSS-пикселях (collect_scale = 1),
+     * потому что итоговый масштаб страницы известен только после всего обхода:
+     * страница должна ещё и влезть в ширину экрана (fit-to-width). */
+    float collect_scale = 1.0f;
+    float z(float value) const { return value * collect_scale; }
     void note_depth(float device_bottom)
     {
         if (device_bottom > content_height)
             content_height = static_cast<int>(device_bottom < 1e7f ? device_bottom : 1e7f);
     }
+
+    /* Масштаб под экран: если содержимое шире вьюпорта (упор в min-width у десктопных
+     * сеток — как у MDN), страницу надо СЖАТЬ, а не обрезать: иначе текст и таблицы
+     * выползают за 1280 px и наезжают друг на друга. */
+    float fit_scale() const
+    {
+        float right = 0.0f;
+        for (const paint_item &item : items) {
+            if (item.fixed)
+                continue;                       /* fixed живёт во вьюпорте, не расширяет документ */
+            const float edge = item.x + item.w;
+            if (edge > right && edge < canvas_width * 8.0f)
+                right = edge;
+        }
+        const double vp = canvas_width / (zoom > 0.01f ? zoom : 1.0f);
+        unsigned beyond = 0;
+        for (const paint_item &item : items)
+            if (!item.fixed && item.x + item.w > vp * 1.02)
+                ++beyond;
+        log("layout: fit probe right=%.0f vp=%.0f beyond=%u", right, vp, beyond);
+        if (right <= vp * 1.02)
+            return zoom;                        /* влезает при выбранном zoom — не трогаем */
+        /* Иначе — сжимаем ВСЮ страницу так, чтобы самое широе место ровно вошло в
+         * ширину экрана. right в CSS-пикселях, screen в пикселях поверхности, значит
+         * scale = screen / right. zoom остаётся только потолком (не увеличиваем). */
+        double scale = static_cast<double>(canvas_width) / (right > 1.0 ? right : 1.0);
+        if (scale > zoom)
+            scale = zoom;
+        if (scale < 0.45)
+            scale = 0.45;                       /* дальше нечитаемо: лучше край, чем каша */
+        return static_cast<float>(scale);
+    }
+
+    void apply_fit_scale()
+    {
+        const float scale = fit_scale();
+        display_scale = scale;
+        content_height = 0;
+        for (paint_item &item : items) {
+            item.x *= scale;
+            item.y *= scale;
+            item.w *= scale;
+            item.h *= scale;
+            item.cx *= scale;
+            item.cy *= scale;
+            item.cw *= scale;
+            item.ch *= scale;
+            item.size *= scale;
+            if (!item.fixed && item.y + item.h > content_height)
+                content_height = static_cast<int>(item.y + item.h < 1e7f ? item.y + item.h : 1e7f);
+        }
+        log("layout: fit scale=%.3f (zoom=%.3f, items=%zu)", scale, zoom, items.size());
+    }
+
+    float display_scale = 1.0f;                 /* фактический CSS px → пиксели поверхности */
 
     /* Координаты в C API — ОТНОСИТЕЛЬНО content-начала родителя (и боксы, и текстовые
      * прогоны). Поэтому в обходе держим pox/poy — абсолютное content-начало родителя,
@@ -900,6 +963,7 @@ struct engine {
         uint32_t color = 0xFF000000u;
         bool underline = false;
         bool has_color = false;
+        std::string raw_font;      /* сырая computed-строка font-size — см. resolve_text */
     };
 
     text_ctx resolve_text(hl_node *n, const text_ctx &inherited)
@@ -907,9 +971,19 @@ struct engine {
         text_ctx t = inherited;
         length_ctx lc{inherited.size, 16.0f, 0.0f, 0.0f, static_cast<float>(canvas_width),
                       static_cast<float>(canvas_height)};
-        const float v = resolve_len(style(n, "font-size"), lc, 0.0f);
-        if (v >= 1.0f && v <= 200.0f)
-            t.size = std::clamp(v, 4.0f, 128.0f);
+        const char *fs = style(n, "font-size");
+        /* computed-стиль отдаёт и НАСЛЕДОВАННУЮ строку: у <h1 style=1.8em> внутри
+         * <span> снова будет "1.8em". Если перемножать на каждом уровне, кегль
+         * растёт геометрически (16 → 28.8 → 51.8 → 93.3) — именно так заголовки
+         * вики становились 96 px и наезжали на соседние строки. Наследованное
+         * значение применяем один раз. */
+        const bool inherited_value = fs && inherited.raw_font == fs;
+        if (fs && *fs && !inherited_value) {
+            const float v = resolve_len(fs, lc, 0.0f, /*for_font*/true);
+            if (v >= 1.0f && v <= 200.0f)
+                t.size = std::clamp(v, 5.0f, 96.0f);
+            t.raw_font = fs;
+        }
         t.face = face_for(style(n, "font-family"), style(n, "font-weight"));
         const char *col = style(n, "color");
         if (col && *col) {
@@ -1508,6 +1582,7 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         float root_clip[4] = {0.0f, 0.0f, 1e6f, 1e6f};
         engine::text_ctx initial;
         e->collect(hl_document_get_root(e->doc), root_clip, 0, 0, 0.0f, 0.0f, initial, 0.0f, 0.0f);
+        e->apply_fit_scale();               /* сжатие под ширину экрана до сортировки и растера */
         e->sort_items();
         log("layout: list items=%zu height=%d ms=%u", e->items.size(), e->content_height, ms_since(list_started));
         log("layout: text runs=%u pushed=%u no-text=%u empty=%u no-width=%u clip-empty=%u hidden=%u nobox=%u display-none=%u",
@@ -1637,11 +1712,22 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
                         if (id.find(needle) != std::string::npos || cls.find(needle) != std::string::npos) {
                             hl_box b{};
                             hl_node_get_box(n, &b);
-                            log("find: <%s> id=%.40s class=%.40s display=%s visibility=%s box=(%.0f,%.0f)%.0fx%.0f",
-                                ref->tag.c_str(), id.c_str(), cls.c_str(),
+                            log("find: <%s> id=%.40s class=%.40s display=%s visibility=%s box=(%.0f,%.0f)%.0fx%.0f font-size=%s color=%s",
+                                ref ? ref->tag.c_str() : "?", id.c_str(), cls.c_str(),
                                 hl_node_get_style(n, "display") ? hl_node_get_style(n, "display") : "-",
                                 hl_node_get_style(n, "visibility") ? hl_node_get_style(n, "visibility") : "-",
-                                b.content_rect.x, b.content_rect.y, b.content_rect.width, b.content_rect.height);
+                                b.content_rect.x, b.content_rect.y, b.content_rect.width, b.content_rect.height,
+                                hl_node_get_style(n, "font-size") ? hl_node_get_style(n, "font-size") : "-",
+                                hl_node_get_style(n, "color") ? hl_node_get_style(n, "color") : "-");
+                            /* цепочка font-size вверх: видно, на кого умножается em */
+                            std::string chain;
+                            for (hl_node *p = n; p && chain.size() < 300; p = hl_node_parent(p)) {
+                                node_ref *pr = static_cast<node_ref *>(hl_node_get_userdata(p));
+                                chain = (pr ? pr->tag : std::string("?")) + ":" +
+                                        std::string(hl_node_get_style(p, "font-size") ? hl_node_get_style(p, "font-size") : "-") +
+                                        " < " + chain;
+                            }
+                            log("chain: %.240s", chain.c_str());
                             ++shown;
                         }
                     }
@@ -1756,8 +1842,11 @@ extern "C" bool browser_layout_click_target(struct browser_layout *layout, unsig
          * Если попали в текст — поднимаемся к элементу-владельцу. */
         /* Экранные пиксели страницы → CSS-координаты движка: делим на zoom,
          * скролл тоже в пикселях поверхности. */
-        hl_node *hit = hl_document_hit_test(e->doc, static_cast<float>(x) / e->zoom,
-                                            (static_cast<float>(y) + e->scroll) / e->zoom);
+        /* Экранные пиксели страницы → CSS-координаты движка: делим на фактический
+         * масштаб (он мог сжаться из-за fit-to-width), скролл в пикселях поверхности. */
+        const float s = e->display_scale > 0.01f ? e->display_scale : 1.0f;
+        hl_node *hit = hl_document_hit_test(e->doc, static_cast<float>(x) / s,
+                                            (static_cast<float>(y) + e->scroll) / s);
         if (hit && hl_node_is_text(hit))
             hit = hl_node_parent(hit);
         for (hl_node *n = hit; n; n = hl_node_parent(n)) {
