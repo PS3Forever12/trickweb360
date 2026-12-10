@@ -723,7 +723,7 @@ static enum image_result decode_svg(const char *data, size_t size, struct browse
     memcpy(xml, data, size);
     xml[size] = 0;
     plutosvg_document_t *document =
-        plutosvg_document_load_from_data(xml, (int)size, -1.f, -1.f, free, xml);
+        plutosvg_document_load_from_data(xml, (int)size, -1.f, -1.f, NULL, NULL);
     if (!document) {
         free(xml);
         return IMAGE_REJECTED;
@@ -761,7 +761,21 @@ static enum image_result decode_svg(const char *data, size_t size, struct browse
         }
     }
     if (pixels) {
-        resample_argb((const unsigned char *)pixels, width, height, pixels, width, height, page);
+        /* PlutoVG writes native-endian, premultiplied 0xAARRGGBB. */
+        for (size_t i = 0, count = (size_t)width * height; i < count; ++i) {
+            uint32_t color = pixels[i];
+            unsigned alpha = color >> 24;
+            if (!alpha || alpha == 255)
+                continue;
+            uint32_t straight = color & 0xFF000000u;
+            for (unsigned shift = 0; shift < 24; shift += 8) {
+                unsigned value = ((color >> shift) & 255) * 255 / alpha;
+                straight |= (value > 255 ? 255 : value) << shift;
+            }
+            pixels[i] = straight;
+        }
+        if (!page)
+            resample_argb32(pixels, width, height, pixels, width, height, false);
         browser_image_release(image);
         *image = (struct browser_image){.pixels = pixels, .width = width, .height = height,
                                        .source_width = (unsigned)ceilf(source_w),
@@ -769,6 +783,7 @@ static enum image_result decode_svg(const char *data, size_t size, struct browse
         browser_image_new_generation(image);
     }
     plutosvg_document_destroy(document);
+    free(xml);
     return pixels ? IMAGE_READY : IMAGE_REJECTED;
 }
 
