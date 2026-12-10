@@ -1,13 +1,3 @@
-TrickWeb360
-Copyright (c) 2026 PS3Forever12 and TrickWeb360 contributors
-
-The project's own code, documentation and test assets (gui-sources/native/,
-scripts/, tools/, docs/, README.md, AGENTS.md) are licensed under
-Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0),
-whose full legal text follows below.
-
-Third-party components keep their own licenses; see NOTICE and LICENSES/.
-
 Attribution-NonCommercial 4.0 International
 
 =======================================================================
@@ -415,3 +405,17 @@ the avoidance of doubt, this paragraph does not form part of the
 public licenses.
 
 Creative Commons may be contacted at creativecommons.org.
+
+--------------------------------------------------------------------------
+Что именно покрывает эта лицензия
+
+Текст выше — канонический CC BY-NC 4.0. Он покрывает собственный код,
+документацию и тестовые материалы проекта TrickWeb360
+(gui-sources/native/, scripts/, tools/, docs/, README.md, AGENTS.md),
+© 2026 PS3Forever12 и участники TrickWeb360.
+
+Сторонние компоненты остаются под своими лицензиями: полные тексты — в
+LICENSES/, разбор обязательств — в LICENSES/THIRD-PARTY.md и NOTICE.
+Коммерческое использование собственного кода проекта — только по отдельному
+разрешению правообладателя. Патенты на кодеки (H.264/H.265/AAC и т. п.)
+этой лицензией НЕ передаются.
