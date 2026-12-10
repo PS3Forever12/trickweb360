@@ -23,3 +23,4 @@ zlib-ng	https://github.com/zlib-ng/zlib-ng	2.2.4 (compat-режим)
 opus	https://github.com/xiph/opus	main (fixed-point)
 sheenbidi	https://github.com/Tehreer/SheenBidi	master
 harfbuzz	https://github.com/harfbuzz/harfbuzz	10.2.0
+htmlayout	https://github.com/wlejon/htmlayout.git	69c24c9d9b1bfb28240f638a041ef727a333b12f
