@@ -15,7 +15,7 @@
 ## 0b. Публичное зеркало
 
 Репозиторий на GitHub: **https://github.com/PS3Forever12/trickweb360** (ветка `main`,
-публичный). Там же `release/Test73-simd-fix/` с готовым XEX и шрифтами.
+публичный). Там же `release/Test75-wiki-crash-fix/` с готовым XEX и шрифтами.
 Ссылки для нейросетей и способ перезаливки — `docs/ONLINE.md`. В git не входят
 `deps/`, `xenon-libs/`, `xsdk-gcc/`, `toolchain-work/`, `build-release/` — они
 восстанавливаются скриптами из `scripts/`.
@@ -86,7 +86,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
    (у нас из-за этого FFmpeg собирается с `--disable-gpl`). Если добавляешь библиотеку —
    сразу положи её текст лицензии в `LICENSES/` и строку в таблицу.
 
-## 4. Текущее состояние (Test73-simd-fix — это `latest`)
+## 4. Текущее состояние (Test75-wiki-crash-fix — это `latest`)
 
 | тест | что внутри | sha256 |
 |---|---|---|
@@ -102,6 +102,8 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 | Test71-ffmpeg-css | H.264 через FFmpeg (Baseline/Main/High) поверх API h264bsd без правки `video_mp4.c`; санитайзер CSS `markup_css_sanitize()` (MDN: parse 1043→305 мс на x86); лимит CSS 18 файлов/1 МБ; очередь A удалена совсем (A = отмена); verbatim-стек в pruner; HLS принимает Main/High | `7efd6fa8af70a9cf…` |
 | Test72-simd | AltiVec SIMD на Xenon: libjpeg-turbo `WITH_SIMD=1` (2794 VMX-инстр.) и zlib-ng VMX (`adler32_vmx`+`slide_hash_vmx`, форсированный `HAVE_VMX`, без runtime-детекта и без POWER8/9); в XEX 4350 VMX и **0 VSX**. ⚠️ В этой сборке libjpeg был собран БЕЗ `WITH_JPEG8=ON` — `JPEG_LIB_VERSION 62` против 80 у заголовков (ABI-рассинхрон). Исправлено в Test73 |
 | **Test73-simd-fix** | libjpeg пересобран с родными опциями (`WITH_JPEG8=ON`, `JPEG_LIB_VERSION 80`, diff jconfig — только `WITH_SIMD`) + AltiVec; zlib оставлен generic (VMX недостижим без Linux auxv runtime-детекта); санитайзер CSS также режет `@media print`; в XEX 4288 VMX, 0 VSX | `7e734627a6d3f7eb…` |
+| Test74-jpeg-generic-trace (диагностика, не для тестов) | **диагностический**: AltiVec-JPEG выключён (подставлен generic `libjpeg.a`, diff jconfig — только `WITH_SIMD`; в XEX 1486 VMX вместо 4288, VSX 0), к wikistrip-санитайзеру это не относится; добавлены трассы `css sanitize begin`, `parse begin stylesheets=`, `image decode begin url=` — обрыв лога укажет фазу. Итог: краш был не в SIMD (в момент падения не было ни одного декода), сборка больше не нужна | `8624392c3b1b8e11…` |
+| **Test75-wiki-crash-fix** | **Фатал Wikipedia исправлен**: `markup_css_sanitize` сканировал CSS без NUL-терминатора (`strstr(css, "@media print")` читал за концом кучи) — поймано хост-репро на реальном wiki-CSS 207 916 б под ASan/UBSan; фикс — `memchr` + копия с терминатором. AltiVec-JPEG возвращён (он был невиновен): 4288 VMX, VSX 0; трассы фаз остались | `47a4187084bd57c1…` |
 
 Размер XEX вырос 9,11 МБ → 11,35 МБ (PlutoVG + HarfBuzz + WOFF2). 211 проверенных страниц образа.
 

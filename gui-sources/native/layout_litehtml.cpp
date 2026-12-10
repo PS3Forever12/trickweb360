@@ -748,6 +748,9 @@ struct browser_layout final : litehtml::document_container {
         unsigned index = image_count;
         auto& picture = pictures[index];
         picture.url = url;
+        /* Test74: трасса перед декодом — обрыв лога сразу после этой строки
+         * означает падение внутри image_decode (JPEG/GIF/BMP). */
+        layout_log("layout: image decode begin bytes=%zu url=%s", bytes, url.c_str());
         if (browser_image_decode_page(data.get(), bytes, &picture.image) != IMAGE_READY) {
             browser_image_release(&picture.image);
             picture.url.clear();
@@ -1024,6 +1027,9 @@ struct browser_layout final : litehtml::document_container {
             css_base = absolute;
             /* Test71: см. markup_css_sanitize — полифиллы @supports/:root * с
              * --переменными умножали время парса на MDN в 7 раз. */
+            /* Test74: трасса до санитайзера — если лг обрывается сразу после
+             * этой строки, падение в markup_css_sanitize/parse (а не в JPEG). */
+            layout_log("layout: css sanitize begin bytes=%zu href=%s", size, absolute);
             size_t clean_size = 0;
             char *cleaned = markup_css_sanitize(css.get(), size, &clean_size);
             if (cleaned) {
@@ -1116,6 +1122,11 @@ extern "C" browser_layout *browser_layout_open_viewport(const char *html, size_t
             if (markup.find("@font-face") != std::string::npos)
                 layout->collect_font_faces(markup, layout->base);
         }
+        /* Test74: последняя трасса перед входом в парсер.  Обрыв лога сразу
+         * после этой строки = падение внутри litehtml/gumbo (парс HTML+CSS),
+         * а не в декодировании картинок (там свои "image decode begin"). */
+        layout_log("layout: parse begin stylesheets=%u css_bytes=%zu html_bytes=%zu",
+                   layout->stylesheet_count, layout->css_bytes, length);
         layout->document = litehtml::document::createFromString(std::string(html, length), layout.get());
         layout_log("layout: parse ms=%u bytes=%zu", layout_ms_since(stage_started), length);
         if (!layout->document) {

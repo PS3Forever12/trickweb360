@@ -142,16 +142,40 @@ static void css_drop_media_print(char *text, size_t *length)
     *length = out;
 }
 
+/* Test74: ЗАПРЕТЕ АСана поймал здесь heap-buffer-overflow.  Буфер css приходит
+ * из css-загрузчика (layout_litehtml.cpp: load()) размером ровно size байт,
+ * без завершающего 0.  Четыре strstr ниже сканируют его как C-строку: если
+ * маркер не найден (или найден у самого конца), скан читает за концом кучи.
+ * На x86 это «невидно» (попадаем в соседний блок), на Xenon — фатал: Wikipedia
+ * с её 207 916-байтовым load.php падала ровно здесь, до первой картинки.
+ * Поэтому сканируем только NUL-терминированную копию. */
 char *markup_css_sanitize(const char *css, size_t length, size_t *out_size)
 {
     if (!css || length < 64)
         return NULL;
-    const char *marker = strstr(css, "@supports");
-    const char *marker2 = strstr(css, "@layer");
-    const char *marker3 = strstr(css, "--");
-    const char *marker4 = strstr(css, "@media print");
-    if (!marker && !marker2 && !marker3 && !marker4)
+    /* Проверять «css[length] == 0» нельзя — это ровно тот же выход за границу.
+     * Ищем терминатор в границах: memchr гарантированно остановится на length.
+     * Встроенный 0 встречаем так же: копия терминируется по первому NUL, как и
+     * прежде, — за пределы буфера при этом ничего не читается. */
+    const char *scan = css;
+    char *terminated = NULL;
+    if (!memchr(css, 0, length)) {
+        terminated = malloc(length + 1);
+        if (!terminated)
+            return NULL;
+        memcpy(terminated, css, length);
+        terminated[length] = 0;
+        scan = terminated;
+    }
+    const char *marker = strstr(scan, "@supports");
+    const char *marker2 = strstr(scan, "@layer");
+    const char *marker3 = strstr(scan, "--");
+    const char *marker4 = strstr(scan, "@media print");
+    if (!marker && !marker2 && !marker3 && !marker4) {
+        free(terminated);
         return NULL;
+    }
+    free(terminated);
     char *work = malloc(length + 1);
     if (!work)
         return NULL;

@@ -4,16 +4,12 @@
 
 ## Состояние на момент передачи
 
-- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test73-simd-fix`
-  (`default.xex` sha256 `7e734627a6d3f7eb5b92d546e5c574f9cad6eea52d97d2179bdcd7bf564eb465`; libjpeg SIMD с родным `WITH_JPEG8=ON`, zlib generic — VMX там недостижим без auxv; санитайзер CSS режет ещё и `@media print`)
-  (`default.xex` 11 296 768 байт, sha256 `7efd6fa8af70a9cf54f31f2181078f8844f1a3e021a12e239260750e137ed8dd`)
-  Внутри: H.264 через FFmpeg (Baseline/Main/High) без правки `video_mp4.c`; санитайзер CSS
-  (настоящая причина 60–90 с на MDN); лимит CSS 18 файлов/1 МБ; ОЧЕРЕДЬ A УДАЛЕНА
-  (A во время загрузки = отмена); verbatim-стек в pruner; HLS принимает Main/High
+- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test75-wiki-crash-fix`
+  (`default.xex` sha256 `47a4187084bd57c16f8052398f88b47ad5192a195eed78f4abc4d734b1f098d9`) — **исправлен фатал на Wikipedia**: `markup_css_sanitize` делал `strstr` по буферу CSS без NUL-терминатора и читал за концом кучи (поймано хост-репро под ASan на реальном `load.php` 207 916 б). AltiVec-JPEG возвращён (он был невиновен — в момент падения не было ни одного декода): 4288 VMX, VSX 0. Остались из Test71: H.264 через FFmpeg без правки `video_mp4.c`, лимит CSS 18 файлов/1 МБ, ОЧЕРЕДЬ A УДАЛЕНА (A во время загрузки = отмена), verbatim-стек в pruner; HLS принимает Main/High
 - Публичное зеркало: https://github.com/PS3Forever12/trickweb360 (`main`, включает
-  `release/Test73-simd-fix/`); ссылки для нейросетей — `docs/ONLINE.md`
+  `release/Test75-wiki-crash-fix/`); ссылки для нейросетей — `docs/ONLINE.md`
 - Цепочка последних сборок: Test65-links → Test66-visual-libs → Test67-quickjs018 →
-  Test68-a-queue → Test69-speed-images → Test70-cancel-fix → Test71-ffmpeg-css → **Test73-simd-fix** (все лежат в
+  Test68-a-queue → Test69-speed-images → Test70-cancel-fix → Test71-ffmpeg-css → Test73-simd-fix → Test74-jpeg-generic-trace → **Test75-wiki-crash-fix** (все лежат в
   `/mnt/d/1/XB360-WEB-RELEASE/`, отчёты в `docs/reports/`)
 - Артефакт сборки: `build-release/TrickWeb360.xex` (тот же, что в релизе)
 - Все vendored-исходники уже внутри репозитория: `deps/{plutosvg,plutovg,woff2,zlib-ng,opus,sheenbidi,harfbuzz,libnsgif,libnsbmp}`
