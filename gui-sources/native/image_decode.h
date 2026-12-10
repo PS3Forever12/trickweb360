@@ -22,6 +22,8 @@ enum image_result browser_image_decode_page(const char *data, size_t size, struc
 enum image_result browser_image_decode(const char *data, size_t size, struct browser_image *image);
 unsigned browser_image_frame_at(const struct browser_image *image, uint64_t elapsed_ms);
 void browser_image_new_generation(struct browser_image *image);
+/* Растр SVG под конечный размер экрана (1.0 = по умолчанию). */
+void browser_image_set_svg_scale(float scale);
 void browser_image_release(struct browser_image *image);
 
 #ifdef __cplusplus

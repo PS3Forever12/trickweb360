@@ -72,7 +72,7 @@ unsigned ms_since(clock::time_point started)
 
 constexpr int scroll_limit = 40000;        /* px за пределы вьюпорта (те же границы, что и клики) */
 constexpr int page_limit = 8 * 1024 * 1024;/* страницы больше — только текстовый режим */
-constexpr unsigned css_file_limit = 32;
+constexpr unsigned css_file_limit = 64;    /* habr в Test77 упёрся в 32 и потерял CSS посередине */
 constexpr size_t css_byte_limit = 6u * 1024 * 1024;
 constexpr size_t css_single_limit = 2u * 1024 * 1024;
 constexpr int picture_limit = 512;
@@ -115,6 +115,49 @@ bool load_typeface(const char *path, typeface &face)
     std::fclose(file);
     face.ready = okay;
     return okay;
+}
+
+/* Шрифты читаются ОДИН раз на процесс. В логе Test77 это видно: `layout: dom ms`
+ * = 810 мс и на 15 КБ странице DuckDuckGo, и на 774 КБ Wikipedia — то есть цена
+ * не парсинга, а повторного чтения 3,1 МБ TTF с USB на КАЖДУЮ страницу
+ * (~4 МБ/с). Разница между страницами — ~14 мс на 200 КБ, как и должно. */
+struct font_set {
+    typeface faces[TYPEFACE_COUNT];
+    bool loaded = false;
+};
+
+static font_set g_fonts;
+
+static bool ensure_fonts()
+{
+    if (g_fonts.loaded)
+        return g_fonts.faces[TYPEFACE_REGULAR].ready;
+    g_fonts.loaded = true;
+    static const char *const paths[TYPEFACE_COUNT] = {
+        "game:/reader.ttf", "game:/web-bold.ttf", "game:/web-italic.ttf",
+        "game:/web-bolditalic.ttf", "game:/web-mono.ttf"
+    };
+    const clock::time_point started = clock::now();
+    for (int i = 0; i < TYPEFACE_COUNT; ++i)
+        if (!load_typeface(paths[i], g_fonts.faces[i]))
+            load_typeface(paths[i] + 6, g_fonts.faces[i]);   /* хост-стенд: файл рядом */
+    log("fonts: loaded regular=%d bold=%d italic=%d bi=%d mono=%d ms=%u",
+        g_fonts.faces[0].ready ? 1 : 0, g_fonts.faces[1].ready ? 1 : 0,
+        g_fonts.faces[2].ready ? 1 : 0, g_fonts.faces[3].ready ? 1 : 0,
+        g_fonts.faces[4].ready ? 1 : 0, ms_since(started));
+    return g_fonts.faces[TYPEFACE_REGULAR].ready;
+}
+
+/* Масштаб страницы: 1 CSS px = 1 px поверхности — на телевизоре это нечитаемо
+ * (16 px = 2 мм высоты знаков). Поэтому рисуем в CSS-вьюпорте surface/zoom,
+ * а список отрисовки умножаем на zoom: текст растеризуется сразу крупным
+ * (не растягивается), картинки — с линейной фильтрацией. */
+static unsigned g_zoom_percent = 150;
+
+static float zoom_from_percent()
+{
+    const float z = static_cast<float>(g_zoom_percent) / 100.0f;
+    return z < 1.0f ? 1.0f : (z > 3.0f ? 3.0f : z);
 }
 
 /* Растровый кэш глифа: (лицо, размер, код точка) → битмап 8-бит покрытия.
@@ -338,8 +381,13 @@ struct engine {
     clock::time_point resource_deadline{};
     bool deadline_armed = false;
 
-    typeface faces[TYPEFACE_COUNT];
+    const typeface *faces = nullptr;      /* общий на процесс кэш (см. ensure_fonts) */
     glyph_cache glyphs;
+    float zoom = 1.0f;                    /* CSS px → пиксели поверхности */
+
+    /* куда уходит время обхода DOM (в логе Test77 habr: tree ms=11986 при 2411 элементах) */
+    unsigned walk_text_ms = 0, walk_attr_ms = 0, walk_image_ms = 0, walk_api_ms = 0;
+    unsigned walk_images_live = 0;
 
     lxb_html_document *dom = nullptr;
     hl_document *doc = nullptr;
@@ -599,7 +647,9 @@ struct engine {
             return false;
         for (lxb_dom_node_t *child = node->first_child; child; child = child->next) {
             if (child->type == LXB_DOM_NODE_TYPE_TEXT || child->type == LXB_DOM_NODE_TYPE_CDATA_SECTION) {
+                const clock::time_point text_started = clock::now();
                 std::string body = text_of(child);
+                walk_text_ms += ms_since(text_started);
                 if (!body.empty()) {
                     hl_node *n = hl_node_create_text(doc, body.c_str());
                     if (!n)
@@ -664,6 +714,7 @@ struct engine {
                 continue;
             }
 
+            const clock::time_point api_started = clock::now();
             hl_node *n = hl_node_create_element(doc, tag.empty() ? "div" : tag.c_str());
             if (!n) {                     /* движок вернул NULL (исключение/память внутри) */
                 log("layout: tree no-node at=%u tag=%.24s", nodes, tag.c_str());
@@ -678,9 +729,15 @@ struct engine {
             ref->tag = tag;
             ref->is_element = true;
             hl_node_set_userdata(n, ref.get());
+            if (parent)
+                hl_node_append_child(parent, n);
+            else
+                hl_document_set_root(doc, n);
             refs.push_back(std::move(ref));
+            walk_api_ms += ms_since(api_started);
 
             /* все атрибуты: по ним селекторы [attr], формы, data-* (lazy-загрузка) */
+            const clock::time_point attr_started = clock::now();
             lxb_dom_element_t *el = lxb_dom_interface_element(child);
             for (lxb_dom_attr_t *a = lxb_dom_element_first_attribute(el); a;
                  a = lxb_dom_element_next_attribute(a)) {
@@ -697,6 +754,7 @@ struct engine {
                 else if (name == "style") hl_node_set_inline_style(n, value.c_str());
                 else hl_node_set_attr(n, name.c_str(), value.c_str());
             }
+            walk_attr_ms += ms_since(attr_started);
 
             /* состояния псевдоклассов, которые можно знать без JS */
             uint32_t state = HL_STATE_NONE;
@@ -733,7 +791,12 @@ struct engine {
                 } else if (tag == "select") {
                     hl_node_set_intrinsic_size(n, aw > 0 ? aw : 140.0f, ah > 0 ? ah : 24.0f);
                 } else if (!src.empty()) {
+                    const clock::time_point image_started = clock::now();
                     int index = load_picture(src, next_base, aw, ah);
+                    const unsigned spent = ms_since(image_started);
+                    walk_image_ms += spent;
+                    if (spent > 40)
+                        ++walk_images_live;      /* не было в prefetch-кэше: сеть + декод */
                     if (index >= 0 && pictures[index].image.pixels) {
                         const browser_image &pic = pictures[index].image;
                         hl_node_set_intrinsic_size(n, aw > 0 ? aw : static_cast<float>(pic.source_width),
@@ -755,10 +818,7 @@ struct engine {
                     hl_node_set_intrinsic_size(n, aw, ah);
             }
 
-            if (!parent)
-                hl_document_set_root(doc, n);
-            else
-                hl_node_append_child(parent, n);
+            /* узел уже пристёгнут выше (сразу после создания) */
             ++nodes;
             build_tree(n, child, next_base, depth + 1);
         }
@@ -800,14 +860,24 @@ struct engine {
             return;
         paint_item item{};
         item.kind = item_rect;
-        item.x = x; item.y = y; item.w = w; item.h = h;
+        item.x = z(x); item.y = z(y); item.w = z(w); item.h = z(h);
         item.color = color;
         item.layer = layer;
         item.sequence = sequence++;
         item.fixed = fixed;
-        if (clip) { item.cx = clip[0]; item.cy = clip[1]; item.cw = clip[2]; item.ch = clip[3]; }
+        if (clip) { item.cx = z(clip[0]); item.cy = z(clip[1]); item.cw = z(clip[2]); item.ch = z(clip[3]); }
         else { item.cx = -1e6f; item.cy = -1e6f; item.cw = 2e6f; item.ch = 2e6f; }
+        if (!fixed)
+            note_depth(item.y + item.h);
         items.push_back(std::move(item));
+    }
+
+    /* CSS px → пиксели поверхности */
+    float z(float value) const { return value * zoom; }
+    void note_depth(float device_bottom)
+    {
+        if (device_bottom > content_height)
+            content_height = static_cast<int>(device_bottom < 1e7f ? device_bottom : 1e7f);
     }
 
     /* Координаты в C API — ОТНОСИТЕЛЬНО content-начала родителя (и боксы, и текстовые
@@ -857,24 +927,26 @@ struct engine {
         ++stat_run_pushed;
         paint_item item{};
         item.kind = item_text;
-        item.x = pox + run.x;
-        item.y = poy + run.y;
-        item.w = run.width;
-        item.h = run.height > 0.0f ? run.height : text.size * 1.2f;
+        item.x = z(pox + run.x);
+        item.y = z(poy + run.y);
+        item.w = z(run.width);
+        item.h = run.height > 0.0f ? z(run.height) : z(text.size * 1.2f);
         item.text.assign(run.text, run.text_len);
-        item.size = text.size;
+        /* кегль для растра — уже в пикселях поверхности: глифы рисуем крупно,
+         * а не растягиваем битмап */
+        item.size = std::clamp(z(text.size), 4.0f, 256.0f);
         item.face = text.face;
         item.color = text.color;
         item.underline = text.underline;
         item.layer = layer;
         item.sequence = sequence++;
         item.fixed = fixed;
-        if (clip) { item.cx = clip[0]; item.cy = clip[1]; item.cw = clip[2]; item.ch = clip[3]; }
+        if (clip) { item.cx = z(clip[0]); item.cy = z(clip[1]); item.cw = z(clip[2]); item.ch = z(clip[3]); }
         else { item.cx = -1e6f; item.cy = -1e6f; item.cw = 2e6f; item.ch = 2e6f; }
         items.push_back(std::move(item));
         /* текст глубже своего бокса (overflow:visible) тоже расширяет документ */
-        if (!fixed && item.y + item.h > content_height)
-            content_height = static_cast<int>(std::min<double>(item.y + item.h, 1e7));
+        if (!fixed)
+            note_depth(item.y + item.h);
         (void)n;
     }
 
@@ -882,13 +954,15 @@ struct engine {
     {
         paint_item item{};
         item.kind = item_image;
-        item.x = x; item.y = y; item.w = w; item.h = h;
+        item.x = z(x); item.y = z(y); item.w = z(w); item.h = z(h);
         item.picture = index;
         item.layer = layer;
         item.sequence = sequence++;
         item.fixed = fixed;
-        if (clip) { item.cx = clip[0]; item.cy = clip[1]; item.cw = clip[2]; item.ch = clip[3]; }
+        if (clip) { item.cx = z(clip[0]); item.cy = z(clip[1]); item.cw = z(clip[2]); item.ch = z(clip[3]); }
         else { item.cx = -1e6f; item.cy = -1e6f; item.cw = 2e6f; item.ch = 2e6f; }
+        if (!fixed)
+            note_depth(item.y + item.h);
         items.push_back(std::move(item));
     }
 
@@ -942,6 +1016,15 @@ struct engine {
         }
 
         const text_ctx text = resolve_text(n, inherited);
+        /* ВАЖНО: движок для display:none возвращает Валидный нулевой бокс, а не false.
+           Проверка «нет бокса» поэтому ничего не пропускала (в логе Test77: nobox=0),
+           и всё, что сайт прячет — панели MDN, свёрнутые секции, шаблонные <template>-
+           куски — рисовалось поверх страницы. Смотрим именно computed display. */
+        const char *disp = style(n, "display");
+        if (disp && !std::strcmp(disp, "none")) {
+            ++stat_display_none;
+            return;
+        }
         const char *visibility = style(n, "visibility");
         const bool hidden = visibility && !std::strcmp(visibility, "hidden");
         if (hidden)
@@ -1030,12 +1113,7 @@ struct engine {
                 push_text(n, run, abs_x, abs_y, child_clip, next_layer, text, is_fixed);
         }
 
-        const float bottom = by + bh;
-        /* Высота документа — по обычному потоку и тексту: absolutely/fixed-боксы
-         * (внепотоковые оверлеи, «skip link» за экраном, huge backdrop) не должны
-         * раздувать диапазон скролла — иначе под страницой пустота. */
-        if (!is_absolute && !is_fixed && bottom > content_height)
-            content_height = static_cast<int>(std::min<double>(bottom, 1e7));
+        /* высоту документа считает note_depth() в пикселях поверхности */
 
         for (size_t i = 0; i < hl_node_child_count(n); ++i) {
             hl_node *child = hl_node_child_at(n, i);
@@ -1181,16 +1259,53 @@ struct engine {
             return;
         int x0 = std::max(ix0, x), y0 = std::max(iy0, y);
         int x1 = std::min(ix1, x + w), y1 = std::min(iy1, y + h);
+        /* При увеличении (zoom > 1) берём билинейную интерполяцию: nearest даёт
+         * «кирпичи», а это как раз то, что видно на скриншотах масштабированных картинок. */
+        const bool smooth = w > static_cast<int>(src.width) || h > static_cast<int>(src.height);
         for (int row = y0; row < y1; ++row) {
-            unsigned sy = static_cast<unsigned>((static_cast<long long>(row - y) * src.height) / h);
-            if (sy >= src.height) sy = src.height - 1;
-            const uint32_t *srcline = src.pixels + static_cast<size_t>(sy) * src.width;
             uint32_t *dst = canvas + static_cast<size_t>(row) * canvas_width;
+            if (!smooth) {
+                unsigned sy = static_cast<unsigned>((static_cast<long long>(row - y) * src.height) / h);
+                if (sy >= src.height) sy = src.height - 1;
+                const uint32_t *srcline = src.pixels + static_cast<size_t>(sy) * src.width;
+                for (int col = x0; col < x1; ++col) {
+                    unsigned sx = static_cast<unsigned>((static_cast<long long>(col - x) * src.width) / w);
+                    if (sx >= src.width) sx = src.width - 1;
+                    uint32_t pixel = srcline[sx];
+                    unsigned alpha = pixel >> 24;
+                    if (alpha >= 255) dst[col] = pixel;
+                    else if (alpha) dst[col] = blend(dst[col], pixel, alpha);
+                }
+                continue;
+            }
+            const float fy = (row - y + 0.5f) * src.height / h - 0.5f;
+            int sy0 = static_cast<int>(std::floor(fy));
+            const float ty = fy - sy0;
+            if (sy0 < 0) { sy0 = 0; }
+            if (sy0 > static_cast<int>(src.height) - 1) sy0 = static_cast<int>(src.height) - 1;
+            const int sy1 = std::min(sy0 + 1, static_cast<int>(src.height) - 1);
             for (int col = x0; col < x1; ++col) {
-                unsigned sx = static_cast<unsigned>((static_cast<long long>(col - x) * src.width) / w);
-                if (sx >= src.width) sx = src.width - 1;
-                uint32_t pixel = srcline[sx];
-                unsigned alpha = pixel >> 24;
+                const float fx = (col - x + 0.5f) * src.width / w - 0.5f;
+                int sx0 = static_cast<int>(std::floor(fx));
+                const float tx = fx - sx0;
+                if (sx0 < 0) { sx0 = 0; }
+                if (sx0 > static_cast<int>(src.width) - 1) sx0 = static_cast<int>(src.width) - 1;
+                const int sx1 = std::min(sx0 + 1, static_cast<int>(src.width) - 1);
+                const uint32_t *r0 = src.pixels + static_cast<size_t>(sy0) * src.width;
+                const uint32_t *r1 = src.pixels + static_cast<size_t>(sy1) * src.width;
+                auto lerp4 = [](uint32_t a, uint32_t b, float k) {
+                    const unsigned w1 = static_cast<unsigned>(k * 256.0f);   /* 0..256 */
+                    const unsigned w0 = 256u - w1;
+                    const unsigned aa = ((a >> 24) * w0 + (b >> 24) * w1) >> 8;
+                    const unsigned ar = (((a >> 16) & 255u) * w0 + ((b >> 16) & 255u) * w1) >> 8;
+                    const unsigned ag = (((a >> 8) & 255u) * w0 + ((b >> 8) & 255u) * w1) >> 8;
+                    const unsigned ab = ((a & 255u) * w0 + (b & 255u) * w1) >> 8;
+                    return (aa << 24) | (ar << 16) | (ag << 8) | ab;
+                };
+                const uint32_t top = lerp4(r0[sx0], r0[sx1], tx);
+                const uint32_t bottom = lerp4(r1[sx0], r1[sx1], tx);
+                const uint32_t pixel = lerp4(top, bottom, ty);
+                const unsigned alpha = pixel >> 24;
                 if (alpha >= 255) dst[col] = pixel;
                 else if (alpha) dst[col] = blend(dst[col], pixel, alpha);
             }
@@ -1236,6 +1351,7 @@ struct engine {
     /* диагностика: где именно теряется текст (счётчики выводятся одной строкой) */
     unsigned stat_runs = 0, stat_run_pushed = 0, stat_run_no_text = 0, stat_run_empty = 0;
     unsigned stat_run_no_width = 0, stat_run_clip_empty = 0, stat_hidden = 0, stat_nobox = 0;
+    unsigned stat_display_none = 0;   /* сколько поддеревьев отсечено по display:none */
 };
 
 /* callbacks для C API */
@@ -1262,6 +1378,19 @@ extern "C" void browser_layout_set_logger(browser_layout_logger logger)
     g_logger = logger;
 }
 
+/* Масштаб страницы для всех последующих загрузок: 100 = 1 CSS px на пиксель
+ * поверхности (на телевизоре нечитаемо), 150 по умолчанию при 720p. */
+extern "C" void browser_layout_set_zoom_percent(unsigned percent)
+{
+    g_zoom_percent = percent < 100u ? 100u : (percent > 300u ? 300u : percent);
+    log("layout: zoom percent=%u", g_zoom_percent);
+}
+
+extern "C" unsigned browser_layout_zoom_percent(void)
+{
+    return g_zoom_percent;
+}
+
 extern "C" struct browser_layout *browser_layout_open_viewport(const char *html, size_t length, const char *url,
                                                               layout_resource load_css, layout_resource load_image,
                                                               unsigned width, unsigned height,
@@ -1282,22 +1411,17 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         e->load = load_css;
         e->fetch_image = load_image;
         e->base = url ? url : "";
+        e->zoom = zoom_from_percent();
+        /* Вектор растеризуем сразу под конечный размер экрана. */
+        browser_image_set_svg_scale(e->zoom);
 
-        static const char *const font_paths[TYPEFACE_COUNT] = {
-            "game:/reader.ttf", "game:/web-bold.ttf", "game:/web-italic.ttf",
-            "game:/web-bolditalic.ttf", "game:/web-mono.ttf"
-        };
-        for (int i = 0; i < TYPEFACE_COUNT; ++i) {
-            if (load_typeface(font_paths[i], e->faces[i]))
-                continue;
-            /* хост-стенд: тот же файл рядом с бинарником */
-            load_typeface(font_paths[i] + 6, e->faces[i]);
-        }
-        if (!e->faces[TYPEFACE_REGULAR].ready) {
+        /* Шрифты — один раз на процесс (см. font_set выше). */
+        if (!ensure_fonts()) {
             log("layout: failed font=reader.ttf");
             delete e;
             return nullptr;
         }
+        e->faces = g_fonts.faces;
         e->glyphs.init(16384, 12u * 1024 * 1024);
 
         e->dom = lxb_html_document_create();
@@ -1320,14 +1444,20 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         log("layout: tree nodes=%u elements=%u css=%u/%zu images=%u/%u ms=%u", e->nodes,
             static_cast<unsigned>(e->refs.size()), e->stylesheets, e->css_bytes, e->images_decoded,
             e->images_requested, ms_since(tree_started));
+        /* из чего сложился обход: сеть+декод картинок обычно и есть главный виновник */
+        log("layout: walk text=%u attr=%u image=%u api=%u ms, live-картинок=%u",
+            e->walk_text_ms, e->walk_attr_ms, e->walk_image_ms, e->walk_api_ms, e->walk_images_live);
 
         for (size_t i = 0; i < e->css_texts.size(); ++i)
             hl_document_add_stylesheet(e->doc, e->css_texts[i].c_str());
 
         hl_text_metrics metrics = {cb_measure, cb_line, cb_ascent, e};
         const clock::time_point layout_started = clock::now();
-        hl_document_layout(e->doc, static_cast<float>(e->canvas_width), static_cast<float>(e->canvas_height),
-                           &metrics);
+        /* Движок думает в CSS-пикселях вьюпорта: surface / zoom. Список отрисовки
+         * потом умножается на zoom — так текст остаётся чётким, а не растянутым. */
+        const float vp_w = static_cast<float>(e->canvas_width) / e->zoom;
+        const float vp_h = static_cast<float>(e->canvas_height) / e->zoom;
+        hl_document_layout(e->doc, vp_w, vp_h, &metrics);
         hl_document_apply_overflow_clipping(e->doc);
         const unsigned layout_ms = ms_since(layout_started);
 
@@ -1337,9 +1467,9 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         e->collect(hl_document_get_root(e->doc), root_clip, 0, 0, 0.0f, 0.0f, initial, 0.0f, 0.0f);
         e->sort_items();
         log("layout: list items=%zu height=%d ms=%u", e->items.size(), e->content_height, ms_since(list_started));
-        log("layout: text runs=%u pushed=%u no-text=%u empty=%u no-width=%u clip-empty=%u hidden=%u nobox=%u",
+        log("layout: text runs=%u pushed=%u no-text=%u empty=%u no-width=%u clip-empty=%u hidden=%u nobox=%u display-none=%u",
             e->stat_runs, e->stat_run_pushed, e->stat_run_no_text, e->stat_run_empty, e->stat_run_no_width,
-            e->stat_run_clip_empty, e->stat_hidden, e->stat_nobox);
+            e->stat_run_clip_empty, e->stat_hidden, e->stat_nobox, e->stat_display_none);
 
         e->canvas = static_cast<uint32_t *>(std::malloc(static_cast<size_t>(e->canvas_width) * e->canvas_height * 4));
         if (!e->canvas) {
@@ -1438,6 +1568,38 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
                                 bottom, hgt ? hgt : "-",
                                 hl_node_get_style(n, "overflow") ? hl_node_get_style(n, "overflow") : "-");
                             ++printed;
+                        }
+                    }
+                    for (size_t i = 0; i < hl_node_child_count(n); ++i)
+                        if (hl_node *c = hl_node_child_at(n, i))
+                            stack.push_back(c);
+                }
+            }
+            if (const char *needle = std::getenv("HL_FIND")) {
+                /* HL_FIND="language-switcher" — показать computed-стилы узлов,
+                 * чей id/class содержит эту строку (разбор «почему панель видно») */
+                std::vector<hl_node *> stack;
+                if (hl_node *root = hl_document_get_root(e->doc))
+                    stack.push_back(root);
+                unsigned walked = 0, shown = 0;
+                while (!stack.empty() && shown < 12) {
+                    hl_node *n = stack.back();
+                    stack.pop_back();
+                    if (++walked > 120000)
+                        break;
+                    node_ref *ref = static_cast<node_ref *>(hl_node_get_userdata(n));
+                    if (ref && ref->dom) {
+                        const std::string id = e->attribute(ref->dom, "id");
+                        const std::string cls = e->attribute(ref->dom, "class");
+                        if (id.find(needle) != std::string::npos || cls.find(needle) != std::string::npos) {
+                            hl_box b{};
+                            hl_node_get_box(n, &b);
+                            log("find: <%s> id=%.40s class=%.40s display=%s visibility=%s box=(%.0f,%.0f)%.0fx%.0f",
+                                ref->tag.c_str(), id.c_str(), cls.c_str(),
+                                hl_node_get_style(n, "display") ? hl_node_get_style(n, "display") : "-",
+                                hl_node_get_style(n, "visibility") ? hl_node_get_style(n, "visibility") : "-",
+                                b.content_rect.x, b.content_rect.y, b.content_rect.width, b.content_rect.height);
+                            ++shown;
                         }
                     }
                     for (size_t i = 0; i < hl_node_child_count(n); ++i)
@@ -1549,8 +1711,10 @@ extern "C" bool browser_layout_click_target(struct browser_layout *layout, unsig
     try {
         /* хит-тест по спецификации: z-order, overflow, pointer-events.
          * Если попали в текст — поднимаемся к элементу-владельцу. */
-        hl_node *hit = hl_document_hit_test(e->doc, static_cast<float>(x),
-                                           static_cast<float>(y) + e->scroll);
+        /* Экранные пиксели страницы → CSS-координаты движка: делим на zoom,
+         * скролл тоже в пикселях поверхности. */
+        hl_node *hit = hl_document_hit_test(e->doc, static_cast<float>(x) / e->zoom,
+                                            (static_cast<float>(y) + e->scroll) / e->zoom);
         if (hit && hl_node_is_text(hit))
             hit = hl_node_parent(hit);
         for (hl_node *n = hit; n; n = hl_node_parent(n)) {

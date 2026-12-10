@@ -43,6 +43,19 @@ extern "C" void browser_layout_set_logger(browser_layout_logger logger)
 {
     g_layout_logger = logger;
 }
+
+/* Путь litehtml масштабом не управляет (там это делал text zoom в UI);
+ * функции существуют, чтобы console.c собирался с любым движком. */
+extern "C" void browser_layout_set_zoom_percent(unsigned percent)
+{
+    (void)percent;
+    layout_log("layout: zoom percent=%u ignored by litehtml engine", percent);
+}
+
+extern "C" unsigned browser_layout_zoom_percent(void)
+{
+    return 100u;
+}
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
 #include "markup_prune.h"

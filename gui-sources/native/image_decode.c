@@ -43,6 +43,15 @@ static void *image_realloc(void *ptr, size_t bytes)
     return bytes <= IMAGE_ALLOC_LIMIT ? realloc(ptr, bytes) : NULL;
 }
 
+/* Множитель растра для векторных картинок: задаёт layout перед декодом, чтобы SVG
+ * rasterизовался сразу под конечный размер на экране, а не растягивался потом. */
+float g_svg_render_scale = 1.0f;
+
+void browser_image_set_svg_scale(float scale)
+{
+    g_svg_render_scale = scale >= 1.0f ? (scale <= 4.0f ? scale : 4.0f) : 1.0f;
+}
+
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_GIF
@@ -703,7 +712,10 @@ static bool is_svg(const char *data, size_t size)
 /* Test66: PlutoSVG/PlutoVG вместо nanosvg — градиенты, clipPath, маски. */
 static enum image_result decode_svg(const char *data, size_t size, struct browser_image *image, bool page)
 {
-    if (size > 64 * 1024 || memchr(data, 0, size))
+    /* 64 КиБ отсекал реальные векторные логотипы: Wikipedia enwiki-25.svg — 115 918
+     * байт, и в логе он уходил в image rejected. 512 КиБ — за глаза для иконок и
+     * геральдики, а взрывной памяти не даёт: растер всё равно ограничен стороной. */
+    if (size > 512 * 1024 || memchr(data, 0, size))
         return IMAGE_REJECTED;
     char *xml = malloc(size + 1);
     if (!xml)
@@ -723,7 +735,9 @@ static enum image_result decode_svg(const char *data, size_t size, struct browse
     if (isfinite(source_w) && isfinite(source_h) && source_w >= 1 && source_h >= 1 &&
         source_w <= 8192 && source_h <= 8192) {
         float longest = fmaxf(source_w, source_h);
-        float max_side = page ? 640.0f : 1024.0f;
+        /* Растр считаем сразу под конечный размер: при increase zoom картинка
+         * тянется по экрану, и вектор надо растеризовать крупнее, а не апскейлить. */
+        float max_side = (page ? 640.0f : 1024.0f) * g_svg_render_scale;
         float scale = fminf(1.0f, max_side / longest);
         width = (unsigned)ceilf(source_w * scale);
         height = (unsigned)ceilf(source_h * scale);

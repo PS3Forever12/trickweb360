@@ -4,14 +4,15 @@
 
 ## Состояние на момент передачи
 
-- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test77-wiki-traces-jpeg-generic`
+- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test78-zoom-displaynone-clickmap`
+  (`default.xex` sha256 `3004b383ad699d12a4c59446b1c485bc0e501cee0d7818b7480e48e8380a5d7d`) — масштаб страницы (150 % по умолчанию, меню → Page zoom), пропуск display:none-поддеревьев, исправленные координаты клика, шрифты один раз на процесс, удалённая инъекция vbulletin, таймеры обхода DOM. Главная находка: движок для display:none возвращает нулевой БОКС, а не «нет бокса» — из-за этого всё скрытое рисовалось поверх.
   (`default.xex` sha256 `df9cdaf9e53548ffb669c372ab287a4717ef7026baa60b8b68f96957bb5b1f37`) — диагностический + обходной: трассы по элементам DOM и по декоду картинок, guard'ы NULL из C API, лимит глубины рекурсии 160, generic libjpeg вместо AltiVec, переключатель картинок в меню. Логи Test76: MDN открылась за 2.5 с (layout parse 508 мс), Wikipedia — фатал внутри обхода дерева сразу после second CSS fetch.
   (`default.xex` sha256 `9c55f4d39ecad0989475d9ecc11659d9471e450a3515211cd610a3c94161fbeb`) — экспериментальная сборка «стокового» рендера: lexbor + htmlayout вместо litehtml, самописный стрип CSS больше не вызывается; страница на весь экран, режим вывода спрашивается у приставки (VdQueryVideoMode) и интерфейс пересчитывается под него; лимиты страниц/кэша подняты. Откат: -DXB360_LAYOUT_ENGINE=litehtml
   (`default.xex` sha256 `47a4187084bd57c16f8052398f88b47ad5192a195eed78f4abc4d734b1f098d9`) — **исправлен фатал на Wikipedia**: `markup_css_sanitize` делал `strstr` по буферу CSS без NUL-терминатора и читал за концом кучи (поймано хост-репро под ASan на реальном `load.php` 207 916 б). AltiVec-JPEG возвращён (он был невиновен — в момент падения не было ни одного декода): 4288 VMX, VSX 0. Остались из Test71: H.264 через FFmpeg без правки `video_mp4.c`, лимит CSS 18 файлов/1 МБ, ОЧЕРЕДЬ A УДАЛЕНА (A во время загрузки = отмена), verbatim-стек в pruner; HLS принимает Main/High
 - Публичное зеркало: https://github.com/PS3Forever12/trickweb360 (`main`, включает
-  `release/Test77-wiki-traces-jpeg-generic/`); ссылки для нейросетей — `docs/ONLINE.md`
+  `release/Test78-zoom-displaynone-clickmap/`); ссылки для нейросетей — `docs/ONLINE.md`
 - Цепочка последних сборок: Test65-links → Test66-visual-libs → Test67-quickjs018 →
-  Test68-a-queue → Test69-speed-images → Test70-cancel-fix → Test71-ffmpeg-css → Test73-simd-fix → Test74-jpeg-generic-trace → Test75-wiki-crash-fix → Test76-fullrender-htmlayout → **Test77-wiki-traces-jpeg-generic** (все лежат в
+  Test68-a-queue → Test69-speed-images → Test70-cancel-fix → Test71-ffmpeg-css → Test73-simd-fix → Test74-jpeg-generic-trace → Test75-wiki-crash-fix → Test76-fullrender-htmlayout → Test77-wiki-traces-jpeg-generic → **Test78-zoom-displaynone-clickmap** (все лежат в
   `/mnt/d/1/XB360-WEB-RELEASE/`, отчёты в `docs/reports/`)
 - Артефакт сборки: `build-release/TrickWeb360.xex` (тот же, что в релизе)
 - Все vendored-исходники уже внутри репозитория: `deps/{plutosvg,plutovg,woff2,zlib-ng,opus,sheenbidi,harfbuzz,libnsgif,libnsbmp}`

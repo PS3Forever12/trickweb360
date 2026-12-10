@@ -44,6 +44,11 @@ void browser_layout_image_stats(const struct browser_layout *layout,
 typedef void (*browser_layout_logger)(const char *format, ...);
 void browser_layout_set_logger(browser_layout_logger logger);
 
+/* Масштаб страницы: 100 = один CSS-пиксель на пиксель поверхности.
+ * Влияет на все последующие browser_layout_open*. */
+void browser_layout_set_zoom_percent(unsigned percent);
+unsigned browser_layout_zoom_percent(void);
+
 #ifdef __cplusplus
 }
 #endif

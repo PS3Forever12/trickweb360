@@ -15,7 +15,7 @@
 ## 0b. Публичное зеркало
 
 Репозиторий на GitHub: **https://github.com/PS3Forever12/trickweb360** (ветка `main`,
-публичный). Там же `release/Test77-wiki-traces-jpeg-generic/` с готовым XEX и шрифтами.
+публичный). Там же `release/Test78-zoom-displaynone-clickmap/` с готовым XEX и шрифтами.
 Ссылки для нейросетей и способ перезаливки — `docs/ONLINE.md`. В git не входят
 `deps/`, `xenon-libs/`, `xsdk-gcc/`, `toolchain-work/`, `build-release/` — они
 восстанавливаются скриптами из `scripts/`.
@@ -86,7 +86,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
    (у нас из-за этого FFmpeg собирается с `--disable-gpl`). Если добавляешь библиотеку —
    сразу положи её текст лицензии в `LICENSES/` и строку в таблицу.
 
-## 4. Текущее состояние (Test77-wiki-traces-jpeg-generic — это `latest`)
+## 4. Текущее состояние (Test78-zoom-displaynone-clickmap — это `latest`)
 
 | тест | что внутри | sha256 |
 |---|---|---|
@@ -242,7 +242,8 @@ FFmpeg по-прежнему собран с `--disable-altivec` (H.264/AAC — 
 ## 6c. Что чинилось в Test71 (по логу Test70)
 
 | Test76-fullrender-htmlayout | Стоковый рендер: lexbor (HTML5/DOM) + htmlayout (CSS L3/L4/L5, flex, grid, hit-test) вместо litehtml и вместо самописного стрипа CSS; страница на ВЕСЬ экран, разрешение спрашивается у приставки (VdQueryVideoMode) и все метрики HUD пересчитываются (16:9/4:3/16:10/5:4 в меню → Screen mode); лимиты подняты (HTML 8 MiB, CSS 2 MiB/файл, кэш 64 MiB, guard /3); хост-замеры: MDN parse 296→48 мс, wiki 2168→715 мс; в XEX 0 символов litehtml, VSX 0 | `9c55f4d39ecad098…` |
-| **Test77-wiki-traces-jpeg-generic** | после фатала Wikipedia на Test76: в обход DOM поставлены трассы (`layout: tree at=… depth=… tag=…`, `layout: image begin bytes=… url=…`, `layout: image ready/rejected`), guard'ы на NULL из C API движка и предел глубины рекурсии 160; AltiVec-JPEG возвращён в generic (SIMD никогда не был подтверждён на консоли: VMX 4361→1559, VSX 0); в меню появился переключатель **Images: on/off** (страница читается и без картинок); в XEX 0 символов litehtml и 0 jsimd_altivec | `df9cdaf9e53548ff…` |
+| Test77-wiki-traces-jpeg-generic | после фатала Wikipedia на Test76: в обход DOM поставлены трассы (`layout: tree at=… depth=… tag=…`, `layout: image begin bytes=… url=…`, `layout: image ready/rejected`), guard'ы на NULL из C API движка и предел глубины рекурсии 160; AltiVec-JPEG возвращён в generic (SIMD никогда не был подтверждён на консоли: VMX 4361→1559, VSX 0); в меню появился переключатель **Images: on/off** (страница читается и без картинок); в XEX 0 символов litehtml и 0 jsimd_altivec | `df9cdaf9e53548ff…` |
+| **Test78-zoom-displaynone-clickmap** | разбор лога Test77: шрифты грузятся ОДИН раз (−0,8 с на страницу — `dom ms≈810` был константой для 15 КБ и 774 КБ), настоящий page zoom (150 % по умолчанию, меню → Page zoom, CSS-вьюпорт = поверхность/zoom, глифы растеризуются крупно, SVG — под конечный размер, увеличение билинейное), клики переведены на page_point_of_pointer (из-за старой схемы `media_fit` `aimed at=278,289` превращалось в `missed at 61,123`), пропуск поддеревьев по computed `display:none` (нулевой бокс от движка не равен «скрыто»! — nobox=0 при 26 810 элементах; хост: MDN 10, wiki 327 отсечений), удалена инъекция vbulletin `* {float:none!important}`, лимиты: CSS 32→64 файла, SVG 64→512 КиБ, и таймеры обхода (`layout: walk text/attr/image/api`) — 12 с habr всё ещё без имени причины | `3004b383ad699d12…` |
 | симптом | причина | фикс |
 |---|---|---|
 | A ждала очереди, «загрузка вне страницы» | `pending_url` + `APPLY_PENDING_NAVIGATION` | очередь удалена; submit проверяет `alive` по всем вкладкам: занято → отмена + `input: navigation refused, worker still busy` |

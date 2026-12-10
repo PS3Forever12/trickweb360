@@ -1173,24 +1173,9 @@ static void *navigate(void *context)
     }
 #endif
 
-    /* CSS-?????? ??? ????????? ??????? (vBulletin, phpBB) */
-    if (strstr(nav->effective_url, "pspx.ru") || strstr(nav->effective_url, "vbulletin")) {
-        static const char vbulletin_css[] =
-            "<style>"
-            "* { float: none !important; max-width: 100% !important; }"
-            "img { max-width: 100% !important; height: auto !important; }"
-            "</style>";
-        size_t new_size = page.size + sizeof(vbulletin_css) - 1;
-        char *new_body = malloc(new_size);
-        if (new_body) {
-            memcpy(new_body, page.body, page.size);
-            memcpy(new_body + page.size, vbulletin_css, sizeof(vbulletin_css) - 1);
-            free(page.body);
-            page.body = new_body;
-            page.size = new_size;
-            xsdk_log_write("css: injected vbulletin reset (size=%zu)", new_size);
-        }
-    }
+    /* Самописная инъекция `* {float:none!important}` для vBulletin убрана: она
+     * ломала авторскую вёрстку форумов (двухколоночные темы схлопывались).
+     * Настоящий float теперь считает htmlayout. */
 
 #ifdef XB360_LEXBOR
     /* Rewrite srcset/lazy-load attributes and warm the image cache before
@@ -1599,7 +1584,7 @@ enum { TAB_LIMIT = 4, KEY_COLUMNS = 15 };
 enum panel { PAGE, MENU, LINKS, KEYBOARD, IMAGE_FULL };
 enum command { ADDRESS, PREVIOUS, FORWARD, RELOAD, HOME, OPEN_LINKS,
                NEW_TAB, CLOSE_TAB, ZOOM, DIAGNOSTICS, SEARCH_PAGE, DISPLAY_MODE,
-               IMAGES_TOGGLE, COMMAND_COUNT };
+               IMAGES_TOGGLE, PAGE_ZOOM, COMMAND_COUNT };
 enum app_screen { SCREEN_HOME, SCREEN_MEDIA_BROWSER, SCREEN_SEARCH, SCREEN_SITE, SCREEN_BROWSER };
 
 static bool media_url(const char *url)
@@ -1615,7 +1600,7 @@ static bool media_url(const char *url)
 static const char *const command_names[COMMAND_COUNT] = {
     "Address", "Back", "Forward", "Reload", "Home", "Page links",
     "New tab", "Close tab", "Text zoom", "Diagnostics", "Search page", "Screen mode",
-    "Images: on/off"
+    "Images: on/off", "Page zoom"
 };
 static const char keys[] =
     "abcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
@@ -1737,6 +1722,23 @@ static bool pointer_in_image(const struct browser_pointer *pointer, struct media
     return x >= rect.x && x - rect.x < rect.width && y >= rect.y && y - rect.y < rect.height;
 }
 
+/* Страница занимает ВЕСЬ экран (кроме полей 16:10), поэтому экранные координаты
+ * курсора превращаются в координаты страницы вычитанием поля, а не через
+ * media_fit с полями 30/188/58 — та схема осталась от 1220x664 внутри рамки и
+ * именно из-за неё клики приходили мимо (`click: A missed at …`). */
+static bool page_point_of_pointer(const struct browser_pointer *pointer, unsigned *x, unsigned *y)
+{
+    if (pointer->x < 0 || pointer->y < (int)g_display.page_offset_y)
+        return false;
+    const unsigned px = (unsigned)pointer->x;
+    const unsigned py = (unsigned)(pointer->y - (int)g_display.page_offset_y);
+    if (px >= g_display.page_width || py >= g_display.page_height)
+        return false;
+    *x = px;
+    *y = py;
+    return true;
+}
+
 #ifdef XB360_LAYOUT
 /* Прокрутка D-pad прячет курсор, но его последние координаты остаются. A должен
  * открыть ссылку в этой точке, иначе клик выглядит мёртвым. */
@@ -1745,20 +1747,12 @@ static bool page_click_at_last_pointer(struct navigation *nav,
                                        unsigned width, unsigned height,
                                        struct media_aspect aspect, bool *submit)
 {
+    (void)width; (void)height; (void)aspect;   /* страница во весь экран: поля не нужны */
     if (!nav->image.pixels || !nav->layout)
         return false;
-    struct media_rect rect = media_fit(nav->image.width, nav->image.height, width, height,
-                                       aspect, PAGE_MARGIN, PAGE_TOP + 24, PAGE_FOOTER, false);
-    if (!pointer_in_image(pointer, rect))
+    unsigned x = 0, y = 0;
+    if (!page_point_of_pointer(pointer, &x, &y))
         return false;
-    int rel_x = pointer->x - (int)rect.x;
-    int rel_y = pointer->y - (int)rect.y;
-    if (rel_x < 0) rel_x = 0;
-    if (rel_y < 0) rel_y = 0;
-    unsigned x = rect.width > 0 ?
-        (unsigned)(((unsigned long long)rel_x * nav->image.width + rect.width / 2) / rect.width) : 0u;
-    unsigned y = rect.height > 0 ?
-        (unsigned)(((unsigned long long)rel_y * nav->image.height + rect.height / 2) / rect.height) : 0u;
     char href[BROWSER_URL_BYTES], target[BROWSER_URL_BYTES];
     char id[16] = {0};
     if (!browser_layout_click_target(nav->layout, x, y, href, sizeof(href), id, sizeof(id)))
@@ -2531,19 +2525,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                     else if (offset >= TAB_LIMIT * 110 && offset < TAB_LIMIT * 110 + 48)
                         action = NEW_TAB;
                 } else if (nav->image.pixels) {
-                    struct media_rect rect = media_fit(nav->image.width, nav->image.height, width, height,
-                                                      media_aspect, PAGE_MARGIN, PAGE_TOP + 24, PAGE_FOOTER, false);
-                    if (pointer_in_image(&pointer, rect)) {
+                    unsigned page_x = 0, page_y = 0;
+                    if (page_point_of_pointer(&pointer, &page_x, &page_y)) {
 #ifdef XB360_LAYOUT
                         if (nav->layout) {
-                            int rel_x = pointer.x - (int)rect.x;
-                            int rel_y = pointer.y - (int)rect.y;
-                            if (rel_x < 0) rel_x = 0;
-                            if (rel_y < 0) rel_y = 0;
-                            unsigned x = rect.width > 0 ?
-                                (unsigned)(((unsigned long long)rel_x * nav->image.width + rect.width / 2) / rect.width) : 0u;
-                            unsigned y = rect.height > 0 ?
-                                (unsigned)(((unsigned long long)rel_y * nav->image.height + rect.height / 2) / rect.height) : 0u;
+                            unsigned x = page_x, y = page_y;
                             char href[BROWSER_URL_BYTES], target[BROWSER_URL_BYTES];
                             char id[16] = {0};
                             if (browser_layout_click_target(nav->layout, x, y, href, sizeof(href), id, sizeof(id))) {
@@ -2737,6 +2723,25 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             xsdk_log_write("display: choice=%s %s", browser_display_choice_name(next), line);
             snprintf(nav->result, sizeof(nav->result), "Screen mode: %s — %s. Перезапуск применит буфер.",
                      browser_display_choice_name(next), g_display.name);
+            panel = PAGE;
+            break;
+        }
+        case PAGE_ZOOM: {
+            /* 1 CSS px = 1 px поверхности на телевизоре нечитаем: 16 px ≈ 2 мм.
+             * Перебор масштаба, применяемого ко ВСЕМ последующим загрузкам. */
+            static const unsigned steps[] = {100u, 125u, 150u, 200u, 250u};
+            unsigned next = 100u;
+            const unsigned current = browser_layout_zoom_percent();
+            for (size_t i = 0; i < sizeof(steps) / sizeof(*steps); ++i)
+                if (steps[i] > current) { next = steps[i]; break; }
+            browser_layout_set_zoom_percent(next);
+            FILE *zoom_file = fopen("game:/zoom.txt", "wb");
+            if (zoom_file) {
+                fprintf(zoom_file, "%u\n", next);
+                fclose(zoom_file);
+            }
+            snprintf(nav->result, sizeof(nav->result), "Масштаб страницы %u%% — нажми X для перезагрузки.",
+                     next);
             panel = PAGE;
             break;
         }
@@ -3193,6 +3198,16 @@ int main(void)
     if (NT_SUCCESS(xsdk_gpu_open())) {
         /* Сохранённый вручную аспект (меню → Screen mode) читаем ДО опроса: он меняет
          * выбор поверхности, но не отменяет ответ приставки. */
+        FILE *zoom_file = fopen("game:/zoom.txt", "rb");
+        if (zoom_file) {
+            char digits[8] = {0};
+            if (fgets(digits, sizeof(digits), zoom_file)) {
+                const unsigned percent = (unsigned)strtoul(digits, NULL, 10);
+                if (percent >= 100 && percent <= 300)
+                    browser_layout_set_zoom_percent(percent);
+            }
+            fclose(zoom_file);
+        }
         FILE *images_file = fopen("game:/images.txt", "rb");
         if (images_file) {
             char word[8] = {0};
