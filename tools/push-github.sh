@@ -12,7 +12,7 @@ full=${GH_REPO:-PS3Forever12/trickweb360}
 msg=${1:-"Test: обновление"}
 export GIT_TERMINAL_PROMPT=0
 
-git add AGENTS.md README.md BUILD.md DEPENDENCIES.md BIG_ENDIAN.md .gitignore \
+git add LICENSE NOTICE LICENSES .gitignore AGENTS.md README.md BUILD.md DEPENDENCIES.md BIG_ENDIAN.md \
         cmake docs gui-sources scripts tools release 2>/dev/null || true
 if ! git diff --cached --quiet; then
   git commit -m "$msg"
