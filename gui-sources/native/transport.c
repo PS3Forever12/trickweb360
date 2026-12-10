@@ -21,19 +21,28 @@
 
 static CURLSH *shared_curl;
 static pthread_mutex_t share_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t cookie_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t dns_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-/* libcurl requires locking callbacks when one share handle is used by more
- * than one thread (prefetch worker + UI image viewer). */
+static pthread_mutex_t *share_mutex_for(curl_lock_data data)
+{
+    switch (data) {
+    case CURL_LOCK_DATA_COOKIE: return &cookie_mutex;
+    case CURL_LOCK_DATA_DNS: return &dns_mutex;
+    default: return &share_mutex;
+    }
+}
+
 static void share_lock(CURL *handle, curl_lock_data data, curl_lock_access access, void *user)
 {
-    (void)handle; (void)data; (void)access; (void)user;
-    pthread_mutex_lock(&share_mutex);
+    (void)handle; (void)access; (void)user;
+    pthread_mutex_lock(share_mutex_for(data));
 }
 
 static void share_unlock(CURL *handle, curl_lock_data data, void *user)
 {
-    (void)handle; (void)data; (void)user;
-    pthread_mutex_unlock(&share_mutex);
+    (void)handle; (void)user;
+    pthread_mutex_unlock(share_mutex_for(data));
 }
 
 int transport_start(void)
@@ -41,12 +50,13 @@ int transport_start(void)
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
         return 1;
     shared_curl = curl_share_init();
-    if (shared_curl) {
-        curl_share_setopt(shared_curl, CURLSHOPT_LOCKFUNC, share_lock);
-        curl_share_setopt(shared_curl, CURLSHOPT_UNLOCKFUNC, share_unlock);
-        curl_share_setopt(shared_curl, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
-        curl_share_setopt(shared_curl, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-        curl_share_setopt(shared_curl, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+    if (!shared_curl ||
+        curl_share_setopt(shared_curl, CURLSHOPT_LOCKFUNC, share_lock) != CURLSHE_OK ||
+        curl_share_setopt(shared_curl, CURLSHOPT_UNLOCKFUNC, share_unlock) != CURLSHE_OK ||
+        curl_share_setopt(shared_curl, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE) != CURLSHE_OK ||
+        curl_share_setopt(shared_curl, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS) != CURLSHE_OK) {
+        transport_stop();
+        return 1;
     }
     return 0;
 }
@@ -443,13 +453,10 @@ static CURLcode configure_easy(CURL *curl, const char *url, const char *ca_file,
     }
     if (headers)
         OPTION(CURLOPT_HTTPHEADER, headers);
-    if (shared_curl)
+    if (kind != REQUEST_CA && shared_curl) {
         OPTION(CURLOPT_SHARE, shared_curl);
-    /* The minimal Xenon curl profile can compile out the cookie engine. */
-    status = curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
-    if (status != CURLE_OK && status != CURLE_UNKNOWN_OPTION && status != CURLE_NOT_BUILT_IN) {
-        snprintf(details, CURL_ERROR_SIZE, "CURLOPT_COOKIEFILE: %s", curl_easy_strerror(status));
-        goto fail;
+        // An empty input enables the in-memory engine without reading a file.
+        OPTION(CURLOPT_COOKIEFILE, "");
     }
     OPTION(CURLOPT_WRITEFUNCTION, append_body);
     OPTION(CURLOPT_WRITEDATA, response);
