@@ -1,5 +1,6 @@
 #include "layout_litehtml.h"
 
+#include <curl/curl.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,10 +13,19 @@
 
 extern "C" int resolve_page_link(const char *base, const char *href, char *url, size_t length)
 {
-    if (!href || !*href || strlen(href) >= length) return 1;
-    (void)base;
-    strcpy(url, href);
-    return 0;
+    CURLU *handle = curl_url();
+    if (!handle)
+        return 1;
+    char *absolute = nullptr;
+    bool ok = curl_url_set(handle, CURLUPART_URL, base, 0) == CURLUE_OK &&
+        curl_url_set(handle, CURLUPART_URL, href, 0) == CURLUE_OK &&
+        curl_url_get(handle, CURLUPART_URL, &absolute, 0) == CURLUE_OK &&
+        strlen(absolute) < length;
+    if (ok)
+        strcpy(url, absolute);
+    curl_free(absolute);
+    curl_url_cleanup(handle);
+    return ok ? 0 : 1;
 }
 
 extern "C" void xsdk_log_write(const char *format, ...)
@@ -27,41 +37,115 @@ extern "C" void xsdk_log_write(const char *format, ...)
     printf("\n");
 }
 
+static size_t receive(char *bytes, size_t size, size_t count, void *arg)
+{
+    auto &data = *static_cast<std::string *>(arg);
+    constexpr size_t limit = 8 * 1024 * 1024;
+    if (size && count > (limit - data.size()) / size)
+        return 0;
+    data.append(bytes, size * count);
+    return size * count;
+}
+
+static std::string fetch(const char *url, std::string *effective = nullptr)
+{
+    CURL *request = curl_easy_init();
+    if (!request)
+        return {};
+    std::string result;
+    curl_easy_setopt(request, CURLOPT_URL, url);
+    curl_easy_setopt(request, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(request, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(request, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(request, CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(request, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(request, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(request, CURLOPT_WRITEFUNCTION, receive);
+    curl_easy_setopt(request, CURLOPT_WRITEDATA, &result);
+    curl_easy_setopt(request, CURLOPT_USERAGENT, "TrickWeb360-host/1.0");
+    long status = 0;
+    if (curl_easy_perform(request) != CURLE_OK ||
+        curl_easy_getinfo(request, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
+        status < 200 || status >= 300) {
+        fprintf(stderr, "fetch failed HTTP %ld: %s\n", status, url);
+        result.clear();
+    } else if (effective) {
+        char *final_url = nullptr;
+        if (curl_easy_getinfo(request, CURLINFO_EFFECTIVE_URL, &final_url) == CURLE_OK && final_url)
+            *effective = final_url;
+    }
+    curl_easy_cleanup(request);
+    return result;
+}
+
+static char *load_resource(const char *base, const char *href, size_t *length)
+{
+    *length = 0;
+    char url[2048];
+    if (resolve_page_link(base, href, url, sizeof(url)))
+        return nullptr;
+    std::string body = fetch(url);
+    if (body.empty())
+        return nullptr;
+    char *copy = static_cast<char *>(malloc(body.size() + 1));
+    if (copy) {
+        memcpy(copy, body.c_str(), body.size() + 1);
+        *length = body.size();
+    }
+    return copy;
+}
+
+static bool write_png(const char *path, const browser_image &image)
+{
+    std::vector<unsigned char> rgb(static_cast<size_t>(image.width) * image.height * 3);
+    for (size_t i = 0; i < rgb.size() / 3; ++i) {
+        uint32_t pixel = image.pixels[i];
+        rgb[i * 3] = static_cast<unsigned char>(pixel >> 16);
+        rgb[i * 3 + 1] = static_cast<unsigned char>(pixel >> 8);
+        rgb[i * 3 + 2] = static_cast<unsigned char>(pixel);
+    }
+    return stbi_write_png(path, image.width, image.height, 3, rgb.data(), image.width * 3) != 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 4) {
-        printf("usage: host_render <html> <png> <url> [width height]\n");
+        printf("usage: host_render <html|--url> <png> <url> [width height]\n");
         return 2;
     }
-    FILE *file = fopen(argv[1], "rb");
-    if (!file) return 3;
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    std::vector<char> html((size_t)size + 1);
-    if (fread(html.data(), 1, (size_t)size, file) != (size_t)size) return 4;
-    fclose(file);
-    html[(size_t)size] = 0;
-    unsigned width = argc > 5 ? (unsigned)atoi(argv[4]) : 1220u;
-    unsigned height = argc > 5 ? (unsigned)atoi(argv[5]) : 664u;
+    std::string base = argv[3];
+    std::vector<char> html;
+    if (!strcmp(argv[1], "--url")) {
+        std::string body = fetch(argv[3], &base);
+        html.assign(body.begin(), body.end());
+    } else {
+        FILE *file = fopen(argv[1], "rb");
+        if (!file)
+            return 3;
+        char chunk[4096];
+        for (size_t bytes; (bytes = fread(chunk, 1, sizeof(chunk), file)) != 0;)
+            html.insert(html.end(), chunk, chunk + bytes);
+        bool read_ok = !ferror(file);
+        fclose(file);
+        if (!read_ok)
+            return 4;
+    }
+    if (html.empty())
+        return 4;
+    unsigned width = argc > 5 ? (unsigned)atoi(argv[4]) : 1280u;
+    unsigned height = argc > 5 ? (unsigned)atoi(argv[5]) : 720u;
 
     browser_layout_set_logger(xsdk_log_write);
     struct browser_image image = {0};
     struct browser_layout *layout = browser_layout_open_viewport(
-        html.data(), (size_t)size, argv[3], nullptr, nullptr, (int)width, (int)height, &image);
+        html.data(), html.size(), base.c_str(), load_resource, load_resource, (int)width, (int)height, &image);
     if (!layout) { printf("render: failed\n"); return 5; }
     printf("render: %s %ux%u\n", argv[1], image.width, image.height);
-    std::vector<unsigned char> rgb((size_t)image.width * image.height * 3);
-    for (unsigned i = 0; i < image.width * image.height; ++i) {
-        uint32_t pixel = image.pixels[i];
-        rgb[i * 3 + 0] = (unsigned char)(pixel >> 16);
-        rgb[i * 3 + 1] = (unsigned char)(pixel >> 8);
-        rgb[i * 3 + 2] = (unsigned char)pixel;
-    }
-    if (!stbi_write_png(argv[2], (int)image.width, (int)image.height, 3, rgb.data(),
-                        (int)image.width * 3))
-        return 6;
+    bool ok = write_png(argv[2], image);
+    browser_layout_scroll(layout, 2400, &image);
+    std::string second = std::string(argv[2]) + ".scroll.png";
+    ok = write_png(second.c_str(), image) && ok;
     browser_layout_close(layout);
     browser_image_release(&image);
-    return 0;
+    return ok ? 0 : 6;
 }
