@@ -36,13 +36,26 @@
 #include <time.h>
 
 #include "xsdk/gpu.h"
+#include "xsdk/display.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
 #include "xsdk/present.h"
 #include "xsdk/text.h"
 #include "xsdk/xam.h"
 
-enum { PAGE_TEXT_BYTES = 16 * 1024, PAGE_MARGIN = 30, PAGE_TOP = 188, PAGE_FOOTER = 58 };
+#include "display_mode.h"
+
+/* Геометрия интерфейса больше не захардкожена под 720p: базовые числа (30/188/58)
+ * пересчитываются пропорционально высоте реальной поверхности — см. display_mode.c.
+ * Страница при этом занимает ВЕСЬ экран, а HUD рисуется поверх неё. */
+enum { PAGE_TEXT_BYTES = 16 * 1024 };
+static struct browser_display g_display;
+#define PAGE_MARGIN ((int32_t)g_display.margin)
+#define PAGE_TOP ((int32_t)g_display.top)
+#define PAGE_FOOTER ((int32_t)g_display.footer)
+/* Остальные числа интерфейса сняты с сетки 1280x720 — пересчитываем подsurface. */
+#define UI_Y(v) ((int32_t)((long long)(v) * g_display.surface_height / 720))
+#define UI_X(v) ((int32_t)((long long)(v) * g_display.surface_width / 1280))
 
 static uint64_t monotonic_ms(void);
 
@@ -618,7 +631,11 @@ static bool keyboard_utf8(const uint16_t *entered, char *out, size_t capacity, b
  * разрешение в ~16 раз.  Восьмикратный запас от свободной памяти честнее:
  * 448 МБ свободно → 4,6 МБ HTML, 269 МБ → 3,0 МБ, и никакого искусственного
  * потолка. */
-enum { LAYOUT_DOM_MULTIPLIER = 8 };
+/* Запас по лёгкому: у lexbor+htmlayout DOM+стиль-кэш весят заметно меньше, чем
+ * 8× от размера HTML (замер хостом: 778 КБ wiki → ~12 МБ live-структур), поэтому
+ * восьмикратный запас превращал guard в отказ для нормальных сайтов.  Три —
+ * консервативно, но даёт открыть страницу целиком. */
+enum { LAYOUT_DOM_MULTIPLIER = 3 };
 
 static size_t layout_free_bytes(unsigned *megabytes)
 {
@@ -1577,7 +1594,8 @@ static void remember_address(struct browser_history *history, const char *url)
 enum { TAB_LIMIT = 4, KEY_COLUMNS = 15 };
 enum panel { PAGE, MENU, LINKS, KEYBOARD, IMAGE_FULL };
 enum command { ADDRESS, PREVIOUS, FORWARD, RELOAD, HOME, OPEN_LINKS,
-               NEW_TAB, CLOSE_TAB, ZOOM, DIAGNOSTICS, SEARCH_PAGE, COMMAND_COUNT };
+               NEW_TAB, CLOSE_TAB, ZOOM, DIAGNOSTICS, SEARCH_PAGE, DISPLAY_MODE,
+               COMMAND_COUNT };
 enum app_screen { SCREEN_HOME, SCREEN_MEDIA_BROWSER, SCREEN_SEARCH, SCREEN_SITE, SCREEN_BROWSER };
 
 static bool media_url(const char *url)
@@ -1592,7 +1610,7 @@ static bool media_url(const char *url)
 
 static const char *const command_names[COMMAND_COUNT] = {
     "Address", "Back", "Forward", "Reload", "Home", "Page links",
-    "New tab", "Close tab", "Text zoom", "Diagnostics", "Search page"
+    "New tab", "Close tab", "Text zoom", "Diagnostics", "Search page", "Screen mode"
 };
 static const char keys[] =
     "abcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
@@ -1603,6 +1621,14 @@ struct browser_tab {
     size_t top;
     bool open;
 };
+
+/* Текст интерфейса лежит ПОВЕРХ страницы (страница теперь во весь экран), поэтому
+ * каждая строка рисуется с контрастной подложкой: тёмное гало + сам глиф. */
+static void hud_text(int32_t x, int32_t y, uint32_t scale, uint32_t color, const char *text)
+{
+    xsdk_text_draw(x + 1, y + 1, scale, 0xFF000000, text);
+    xsdk_text_draw(x, y, scale, color, text);
+}
 
 static void rule(uint32_t width, int32_t y)
 {
@@ -2057,8 +2083,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
         columns = 128;
 #ifdef XB360_LAYOUT
     for (unsigned i = 0; i < TAB_LIMIT; ++i) {
-        tabs[i].nav.viewport_width = width > 2 * PAGE_MARGIN ? width - 2 * PAGE_MARGIN : width;
-        tabs[i].nav.viewport_height = height > 56 ? height - 56 : height;
+        /* Страница занимает ВЕСЬ экран: вьюпорт = вся поверхность вывода,
+         * никаких 30-пиксельных полей и 56 строк «шапки».  Интерфейс сверху
+         * накладывается узкой полосой (see draw_hud_band). */
+        tabs[i].nav.viewport_width = g_display.page_width ? g_display.page_width : width;
+        tabs[i].nav.viewport_height = g_display.page_height ? g_display.page_height : height;
     }
 #endif
     unsigned active = 0;
@@ -2074,9 +2103,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
     char screen_url[BROWSER_URL_BYTES] = {0};
     bool site_pending = false;
     uint64_t site_started_ms = 0;
+    char page_hint[192] = {0};
+    /* Справка: что ответила приставка и под что подстроились (виден 9 секунд). */
+    browser_display_describe(&g_display, page_hint, sizeof(page_hint));
     uint64_t image_hint_until = 0;
-    char page_hint[96] = {0};
-    uint64_t page_hint_until = 0;
+    uint64_t page_hint_until = monotonic_ms() + 9000;
     /* Test71: никакой «загрузки вне страницы».  Пока поток навигации жив,
      * новая страница не стартует и ничего не запоминается: A/B только отменяют
      * текущую загрузку, а следующий заход — исключительно по воле пользователя. */
@@ -2683,6 +2714,27 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             index_page(&scroll, nav->result, columns);
             break;
         case DIAGNOSTICS: diagnostics = !diagnostics; break;
+        case DISPLAY_MODE: {
+            /* Все варианты вывода: auto → 16:9 → 4:3 → 16:10 → 5:4.
+             * Размер фронт-буфера меняется только при открытии дисплея, поэтому
+             * пишем выбор в файл настройки и предупреждаем про перезапуск. */
+            const unsigned next = (browser_display_get_choice() + 1) % DISPLAY_ASPECT_COUNT;
+            browser_display_set_choice(next);
+            browser_display_probe(&g_display);
+            browser_display_apply_surface(&g_display, width, height);
+            FILE *setting = fopen("game:/display.txt", "wb");
+            if (setting) {
+                fprintf(setting, "%s\n", browser_display_choice_name(next));
+                fclose(setting);
+            }
+            char line[192];
+            browser_display_describe(&g_display, line, sizeof(line));
+            xsdk_log_write("display: choice=%s %s", browser_display_choice_name(next), line);
+            snprintf(nav->result, sizeof(nav->result), "Screen mode: %s — %s. Перезапуск применит буфер.",
+                     browser_display_choice_name(next), g_display.name);
+            panel = PAGE;
+            break;
+        }
         case COMMAND_COUNT: break;
         }
 
@@ -2866,13 +2918,40 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             continue;
         }
         update_performance_hud(&hud);
+#ifdef XB360_LAYOUT
+        /* Страница — ПЕРВОЙ и на ВЕСЬ экран (1280x720 / 1280x960 / 1280x1024 — что
+         * показала приставка), интерфейс сверху с контрастным гало. */
+        bool page_first = false;
+        if (screen == SCREEN_BROWSER && panel == PAGE && !working && nav->image.pixels) {
+            struct media_rect rect = {0, g_display.page_offset_y ? g_display.page_offset_y : 0,
+                                      g_display.page_width ? g_display.page_width : width,
+                                      g_display.page_height ? g_display.page_height : height};
+            pthread_mutex_lock(&image_mutex);
+#ifdef XB360_VIDEO_GPU_YUV
+            page_first = present_video ? draw_video_yuv(&nav->image, width, height, rect)
+                                       : browser_image_draw_rect(&nav->image, width, height, rect);
+#else
+            page_first = browser_image_draw_rect(&nav->image, width, height, rect);
+#endif
+            pthread_mutex_unlock(&image_mutex);
+#ifdef XB360_VIDEO
+            if (page_first && present_video) {
+                video_drawn = true;
+                log_video_frame(nav);
+            }
+#endif
+            (void)page_first;
+        }
+#else
+        bool page_first = false;
+#endif
         if (screen == SCREEN_BROWSER)
-            xsdk_text_draw(PAGE_MARGIN, 26, 2, 0xFFE9EEF5, "TrickWeb360");
+            hud_text(PAGE_MARGIN, UI_Y(26), 2, 0xFFE9EEF5, "TrickWeb360");
         if (diagnostics) {
             uint32_t hud_width, hud_height;
             xsdk_text_measure(hud.label, 1, &hud_width, &hud_height);
             int32_t x = width > hud_width + PAGE_MARGIN ? (int32_t)(width - hud_width - PAGE_MARGIN) : 0;
-            xsdk_text_draw(x, x >= PAGE_MARGIN + 200 ? 36 : 52, 1, 0xFFCCD9EA, hud.label);
+            hud_text(x, x >= PAGE_MARGIN + UI_X(200) ? UI_Y(36) : UI_Y(52), 1, 0xFFCCD9EA, hud.label);
         }
         if (screen != SCREEN_BROWSER) {
             if (screen == SCREEN_HOME)
@@ -2887,7 +2966,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             if (working) {
                 char status[BROWSER_URL_BYTES + 64];
                 snprintf(status, sizeof(status), "Loading: %s  (B cancels)", nav->url);
-                xsdk_text_draw(PAGE_MARGIN, (int32_t)height - PAGE_FOOTER - 6, 1, 0xFFFFDE77, status);
+                hud_text(PAGE_MARGIN, (int32_t)height - PAGE_FOOTER - 6, 1, 0xFFFFDE77, status);
             }
             xsdk_gpu_resolve(address, width, height, 0xFF101722);
             xsdk_present_end();
@@ -2906,26 +2985,26 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 size_t host_length = strcspn(host, "/?#");
                 snprintf(label, sizeof(label), i == active ? "[%.*s]" : " %.*s",
                          host_length > 10 ? 10 : (int)host_length, host);
-                xsdk_text_draw(PAGE_MARGIN + (int32_t)i * 110, 75, 1,
-                               i == active ? 0xFF66E3C4 : 0xFF9CAFC6, label);
+                hud_text(PAGE_MARGIN + (int32_t)i * UI_X(110), UI_Y(75), 1,
+                         i == active ? 0xFF66E3C4 : 0xFF9CAFC6, label);
             }
         }
-        xsdk_text_draw(PAGE_MARGIN + TAB_LIMIT * 110, 75, 1, 0xFF66E3C4, "+ Tab");
-        rule(width, 91);
+        hud_text(PAGE_MARGIN + TAB_LIMIT * UI_X(110), UI_Y(75), 1, 0xFF66E3C4, "+ Tab");
+        rule(width, UI_Y(91));
 
         if (ui.address_visible || panel == KEYBOARD) {
             static const char *const nav_labels[] = {"Back", "Next", "Reload", "Home"};
             for (enum command item = PREVIOUS; item <= HOME; ++item) {
                 bool focused = panel == PAGE && item == toolbar;
-                xsdk_text_draw(PAGE_MARGIN + (int32_t)(item - PREVIOUS) * 60, 120, 1,
-                               focused ? 0xFF66E3C4 : 0xFF9CAFC6, nav_labels[item - PREVIOUS]);
+                hud_text(PAGE_MARGIN + (int32_t)(item - PREVIOUS) * UI_X(60), UI_Y(120), 1,
+                         focused ? 0xFF66E3C4 : 0xFF9CAFC6, nav_labels[item - PREVIOUS]);
             }
-            xsdk_text_draw(PAGE_MARGIN + 240, 120, 1, toolbar == ADDRESS ? 0xFF66E3C4 : 0xFF9CAFC6, ">");
-            xsdk_text_draw((int32_t)width - PAGE_MARGIN - 38, 120, 1, 0xFF9CAFC6, "Menu");
+            hud_text(PAGE_MARGIN + UI_X(240), UI_Y(120), 1, toolbar == ADDRESS ? 0xFF66E3C4 : 0xFF9CAFC6, ">");
+            hud_text((int32_t)width - PAGE_MARGIN - UI_X(38), UI_Y(120), 1, 0xFF9CAFC6, "Menu");
             if (!working) {
                 const char *url = panel == KEYBOARD ? entry : nav->url;
                 char address_label[129];
-                int limit = ((int)width - 2 * PAGE_MARGIN - 305) / XSDK_TEXT_CELL_WIDTH;
+                int limit = ((int)width - 2 * PAGE_MARGIN - UI_X(305)) / XSDK_TEXT_CELL_WIDTH;
                 if (limit > 128)
                     limit = 128;
                 if (limit > 0) {
@@ -2933,10 +3012,10 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                     if (panel == KEYBOARD && length > (size_t)limit)
                         url += length - (size_t)limit;
                     snprintf(address_label, sizeof(address_label), "%.*s", limit, url);
-                    xsdk_text_draw(PAGE_MARGIN + 255, 120, 1, 0xFFE9EEF5, address_label);
+                    hud_text(PAGE_MARGIN + UI_X(255), UI_Y(120), 1, 0xFFE9EEF5, address_label);
                 }
             }
-            rule(width, 151);
+            rule(width, UI_Y(151));
 
         }
 
@@ -2949,7 +3028,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             else
                 snprintf(loading, sizeof(loading), "%s", edit ? "Waiting for keyboard..." :
                          "Loading page...  (B cancels)");
-            xsdk_text_draw(PAGE_MARGIN, PAGE_TOP, 1, 0xFF66E3C4, loading);
+            hud_text(PAGE_MARGIN, PAGE_TOP, 1, 0xFF66E3C4, loading);
         } else if (panel == KEYBOARD)
             draw_keyboard(key, form_entry);
         else if (panel == PAGE) {
@@ -2957,27 +3036,30 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 if (!is_google_home(nav->url)) {
                     const char *label = !strncmp(nav->url, google_search, sizeof(google_search) - 1) ?
                         "Y Search again   Start Links" : nav->result;
-                    xsdk_text_draw(PAGE_MARGIN, PAGE_TOP, 1, 0xFFE9EEF5, label);
+                    hud_text(PAGE_MARGIN, PAGE_TOP, 1, 0xFFE9EEF5, label);
                 }
-                pthread_mutex_lock(&image_mutex);
+                if (!page_first) {
+                    /* только если страница ещё не легла полноэкранным кадром выше */
+                    pthread_mutex_lock(&image_mutex);
 #ifdef XB360_VIDEO_GPU_YUV
-                bool drawn = present_video ? draw_video_yuv(&nav->image, width, height,
-                    media_fit(nav->image.width, nav->image.height, width, height, media_aspect,
-                              PAGE_MARGIN, PAGE_TOP + 24, PAGE_FOOTER, false)) :
+                    bool drawn = present_video ? draw_video_yuv(&nav->image, width, height,
+                        media_fit(nav->image.width, nav->image.height, width, height, media_aspect,
+                                  PAGE_MARGIN, PAGE_TOP + 24, PAGE_FOOTER, false)) :
 #else
-                bool drawn =
+                    bool drawn =
 #endif
-                    browser_image_draw(&nav->image, width, height, media_aspect,
-                                                PAGE_MARGIN, PAGE_TOP + 24, PAGE_FOOTER, false);
-                pthread_mutex_unlock(&image_mutex);
-                if (!drawn)
-                    xsdk_text_draw(PAGE_MARGIN, PAGE_TOP + 24, 1, 0xFFE9EEF5, "Image preview unavailable.");
+                        browser_image_draw(&nav->image, width, height, media_aspect,
+                                                    PAGE_MARGIN, PAGE_TOP + 24, PAGE_FOOTER, false);
+                    pthread_mutex_unlock(&image_mutex);
+                    if (!drawn)
+                        hud_text(PAGE_MARGIN, PAGE_TOP + 24, 1, 0xFFE9EEF5, "Image preview unavailable.");
 #ifdef XB360_VIDEO
-                else {
-                    video_drawn = present_video != NULL;
-                    log_video_frame(nav);
-                }
+                    else {
+                        video_drawn = present_video != NULL;
+                        log_video_frame(nav);
+                    }
 #endif
+                }
             } else {
                 draw_page(nav->result, width, visible, columns, scale, &scroll, &nav->links);
             }
@@ -3006,15 +3088,15 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
         const char *controls = panel == KEYBOARD ? "A Add   B Erase   X Clear   Start Go   Back Cancel" :
                                panel != PAGE ? "A Select   B Close" :
                                "Y Menu   LB/RB Tabs   B Back   X Reload   Start Links";
-        xsdk_text_draw(PAGE_MARGIN, (int32_t)height - 35, 1, 0xFFCCD9EA, controls);
+        hud_text(PAGE_MARGIN, (int32_t)height - UI_Y(35), 1, 0xFFCCD9EA, controls);
         if (!working && nav->status && width >= 700) {
             char status[24];
             snprintf(status, sizeof(status), "HTTP %ld", nav->status);
-            xsdk_text_draw((int32_t)width - 118, (int32_t)height - 35, 1, 0xFF66E3C4, status);
+            hud_text((int32_t)width - UI_X(118), (int32_t)height - UI_Y(35), 1, 0xFF66E3C4, status);
         }
         draw_pointer(&pointer, width, height);
         if (monotonic_ms() < page_hint_until)
-            xsdk_text_draw(PAGE_MARGIN, (int32_t)height - PAGE_FOOTER - 18, 1, 0xFFFFDE77, page_hint);
+            hud_text(PAGE_MARGIN, (int32_t)height - PAGE_FOOTER - 18, 1, 0xFFFFDE77, page_hint);
         xsdk_gpu_resolve(address, width, height, 0xFF101722);
 #ifdef XB360_VIDEO
 #ifdef XB360_VIDEO_GPU_YUV
@@ -3091,8 +3173,32 @@ int main(void)
 
     int error = 1;
     if (NT_SUCCESS(xsdk_gpu_open())) {
+        /* Сохранённый вручную аспект (меню → Screen mode) читаем ДО опроса: он меняет
+         * выбор поверхности, но не отменяет ответ приставки. */
+        FILE *setting = fopen("game:/display.txt", "rb");
+        if (setting) {
+            char word[16] = {0};
+            if (fgets(word, sizeof(word), setting)) {
+                if (!strncmp(word, "auto", 4)) browser_display_set_choice(DISPLAY_ASPECT_AUTO);
+                else if (!strncmp(word, "4:3", 3)) browser_display_set_choice(DISPLAY_ASPECT_4_3);
+                else if (!strncmp(word, "16:9", 4)) browser_display_set_choice(DISPLAY_ASPECT_16_9);
+                else if (!strncmp(word, "16:10", 5)) browser_display_set_choice(DISPLAY_ASPECT_16_10);
+                else if (!strncmp(word, "5:4", 3)) browser_display_set_choice(DISPLAY_ASPECT_5_4);
+            }
+            fclose(setting);
+        }
+        /* Спрашиваем приставку, какой у неё вывод, и подстраиваемся ДО открытия
+         * дисплея: на 4:3 просим letterbox-поверхность 1280x960. */
+        browser_display_probe(&g_display);
+        xsdk_display_force_letterbox(g_display.surface_height >= 960);
+        DbgPrint("TrickWeb360: display %s\n", g_display.report);
         uint32_t width = 0, height = 0;
         if (NT_SUCCESS(xsdk_present_open(XSDK_DISPLAY_720P, 2, 1, &width, &height))) {
+            /* Финальная геометрия — по фактическому размеру поверхности. */
+            browser_display_apply_surface(&g_display, width, height);
+            DbgPrint("TrickWeb360: surface %ux%u page %ux%u offset %u\n", g_display.surface_width,
+                     g_display.surface_height, g_display.page_width, g_display.page_height,
+                     g_display.page_offset_y);
             if (NT_SUCCESS(xsdk_text_open())) {
                 show(width, height, &nav, network);
                 xsdk_text_close();

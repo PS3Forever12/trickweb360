@@ -15,7 +15,7 @@
 ## 0b. Публичное зеркало
 
 Репозиторий на GitHub: **https://github.com/PS3Forever12/trickweb360** (ветка `main`,
-публичный). Там же `release/Test75-wiki-crash-fix/` с готовым XEX и шрифтами.
+публичный). Там же `release/Test76-fullrender-htmlayout/` с готовым XEX и шрифтами.
 Ссылки для нейросетей и способ перезаливки — `docs/ONLINE.md`. В git не входят
 `deps/`, `xenon-libs/`, `xsdk-gcc/`, `toolchain-work/`, `build-release/` — они
 восстанавливаются скриптами из `scripts/`.
@@ -86,7 +86,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
    (у нас из-за этого FFmpeg собирается с `--disable-gpl`). Если добавляешь библиотеку —
    сразу положи её текст лицензии в `LICENSES/` и строку в таблицу.
 
-## 4. Текущее состояние (Test75-wiki-crash-fix — это `latest`)
+## 4. Текущее состояние (Test76-fullrender-htmlayout — это `latest`)
 
 | тест | что внутри | sha256 |
 |---|---|---|
@@ -241,6 +241,7 @@ FFmpeg по-прежнему собран с `--disable-altivec` (H.264/AAC — 
 
 ## 6c. Что чинилось в Test71 (по логу Test70)
 
+| **Test76-fullrender-htmlayout** | Стоковый рендер: lexbor (HTML5/DOM) + htmlayout (CSS L3/L4/L5, flex, grid, hit-test) вместо litehtml и вместо самописного стрипа CSS; страница на ВЕСЬ экран, разрешение спрашивается у приставки (VdQueryVideoMode) и все метрики HUD пересчитываются (16:9/4:3/16:10/5:4 в меню → Screen mode); лимиты подняты (HTML 8 MiB, CSS 2 MiB/файл, кэш 64 MiB, guard /3); хост-замеры: MDN parse 296→48 мс, wiki 2168→715 мс; в XEX 0 символов litehtml, VSX 0 | `9c55f4d39ecad098…` |
 | симптом | причина | фикс |
 |---|---|---|
 | A ждала очереди, «загрузка вне страницы» | `pending_url` + `APPLY_PENDING_NAVIGATION` | очередь удалена; submit проверяет `alive` по всем вкладкам: занято → отмена + `input: navigation refused, worker still busy` |

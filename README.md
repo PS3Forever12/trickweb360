@@ -1,6 +1,6 @@
 # TrickWeb360 — браузер для Xbox 360
 
-Текущая сборка: **Test75-wiki-crash-fix** (`/mnt/d/1/XB360-WEB-RELEASE/latest`).
+Текущая сборка: **Test76-fullrender-htmlayout** (`/mnt/d/1/XB360-WEB-RELEASE/latest`).
 XEX2, PowerPC Xenon (big-endian), 362 МБ RAM, вывод 1280×720.
 
 ## Что это

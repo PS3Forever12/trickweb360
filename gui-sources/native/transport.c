@@ -60,7 +60,7 @@ void transport_stop(void)
     curl_global_cleanup();
 }
 
-enum { MAX_BODY = 2 * 1024 * 1024 };
+enum { MAX_BODY = 8 * 1024 * 1024 };
 
 enum request_kind { REQUEST_PAGE, REQUEST_BROWSER, REQUEST_CA, REQUEST_RESOURCE, REQUEST_CSS,
                    REQUEST_IMAGE, REQUEST_GATE_INIT, REQUEST_GATE_CHALLENGE };
@@ -76,7 +76,10 @@ struct response_body {
 /* ------------------------------------------------------------------------- */
 /* Resource cache: keeps fetched CSS/JS/images in RAM so a page that asks for
  * the same URL twice (prefetch pass + litehtml layout) does not hit the net.  */
-enum { CACHE_BUDGET = 8 * 1024 * 1024, CACHE_SLOTS = 160, CACHE_URL = 512 };
+/* Страницы должны открываться ЦЕЛИКОМ: кэш 8 МБ не вмещал CSS+картинки
+ * современных сайтов, и всё reloading шло в сеть.  64 МБ при 450 МБ кучи —
+ * пятая часть, зато второй визит почти не требует сети. */
+enum { CACHE_BUDGET = 64 * 1024 * 1024, CACHE_SLOTS = 768, CACHE_URL = 512 };
 
 struct cache_slot {
     char *url;
@@ -467,8 +470,10 @@ static CURLcode fetch(const char *url, const char *ca_file, const char *referer,
     CURLcode status;
     bool resource = kind >= REQUEST_RESOURCE;
     struct response_body response = {.page = page,
-        .limit = kind == REQUEST_CSS ? 256 * 1024 : kind == REQUEST_IMAGE ? 1024 * 1024 :
-                 resource ? 64 * 1024 : MAX_BODY,
+        /* Один CSS современного сайта легко весит больше 256 КБ (Vite/webpack-бандлы),
+         * а картинка-герой — больше 1 МБ.  Обрезка превращала страницу в огрызок. */
+        .limit = kind == REQUEST_CSS ? 2 * 1024 * 1024 : kind == REQUEST_IMAGE ? 4 * 1024 * 1024 :
+                 resource ? 256 * 1024 : MAX_BODY,
         .allow_video_file = kind == REQUEST_BROWSER, .downloaded = downloaded};
     struct curl_slist *headers = NULL;
     status = configure_easy(curl, url, ca_file, kind, page, &response, details, &headers);
@@ -872,7 +877,7 @@ void transport_prefetch(const char *document, const char *ca_file, const char *c
                 continue;
             item->easy = easy;
             item->response.page = &item->page;
-            item->response.limit = 1024 * 1024;
+            item->response.limit = 4 * 1024 * 1024;
             item->response.allow_video_file = false;
             item->response.downloaded = NULL;
             CURLcode status = configure_easy(easy, item->url, ca_file, REQUEST_IMAGE, &item->page,

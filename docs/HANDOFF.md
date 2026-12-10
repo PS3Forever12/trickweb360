@@ -4,12 +4,13 @@
 
 ## Состояние на момент передачи
 
-- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test75-wiki-crash-fix`
+- Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test76-fullrender-htmlayout`
+  (`default.xex` sha256 `9c55f4d39ecad0989475d9ecc11659d9471e450a3515211cd610a3c94161fbeb`) — экспериментальная сборка «стокового» рендера: lexbor + htmlayout вместо litehtml, самописный стрип CSS больше не вызывается; страница на весь экран, режим вывода спрашивается у приставки (VdQueryVideoMode) и интерфейс пересчитывается под него; лимиты страниц/кэша подняты. Откат: -DXB360_LAYOUT_ENGINE=litehtml
   (`default.xex` sha256 `47a4187084bd57c16f8052398f88b47ad5192a195eed78f4abc4d734b1f098d9`) — **исправлен фатал на Wikipedia**: `markup_css_sanitize` делал `strstr` по буферу CSS без NUL-терминатора и читал за концом кучи (поймано хост-репро под ASan на реальном `load.php` 207 916 б). AltiVec-JPEG возвращён (он был невиновен — в момент падения не было ни одного декода): 4288 VMX, VSX 0. Остались из Test71: H.264 через FFmpeg без правки `video_mp4.c`, лимит CSS 18 файлов/1 МБ, ОЧЕРЕДЬ A УДАЛЕНА (A во время загрузки = отмена), verbatim-стек в pruner; HLS принимает Main/High
 - Публичное зеркало: https://github.com/PS3Forever12/trickweb360 (`main`, включает
-  `release/Test75-wiki-crash-fix/`); ссылки для нейросетей — `docs/ONLINE.md`
+  `release/Test76-fullrender-htmlayout/`); ссылки для нейросетей — `docs/ONLINE.md`
 - Цепочка последних сборок: Test65-links → Test66-visual-libs → Test67-quickjs018 →
-  Test68-a-queue → Test69-speed-images → Test70-cancel-fix → Test71-ffmpeg-css → Test73-simd-fix → Test74-jpeg-generic-trace → **Test75-wiki-crash-fix** (все лежат в
+  Test68-a-queue → Test69-speed-images → Test70-cancel-fix → Test71-ffmpeg-css → Test73-simd-fix → Test74-jpeg-generic-trace → Test75-wiki-crash-fix → **Test76-fullrender-htmlayout** (все лежат в
   `/mnt/d/1/XB360-WEB-RELEASE/`, отчёты в `docs/reports/`)
 - Артефакт сборки: `build-release/TrickWeb360.xex` (тот же, что в релизе)
 - Все vendored-исходники уже внутри репозитория: `deps/{plutosvg,plutovg,woff2,zlib-ng,opus,sheenbidi,harfbuzz,libnsgif,libnsbmp}`
