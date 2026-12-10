@@ -69,9 +69,15 @@ Test78 ввёл настоящий масштаб: движок считает �
 
 ## Как пользоваться
 
-Скопируй в одну папку на USB (FAT32, имя папки ≤ 32 символов): `default.xex`, `reader.ttf`,
-`web-bold.ttf`, `web-italic.ttf`, `web-bolditalic.ttf`, `web-mono.ttf`, и запусти через
-Aurora/XeXMenu. Без шрифтов XEX работает, но останется одно начертание.
+Скопируй в одну папку на USB (FAT32, имя папки ≤ 32 символов): `default.xex`, **`cacert.pem`**,
+`reader.ttf`, `web-bold.ttf`, `web-italic.ttf`, `web-bolditalic.ttf`, `web-mono.ttf`, и запусти
+через Aurora/XeXMenu. Без шрифтов XEX работает, но останется одно начертание.
+
+**`cacert.pem` обязателен для HTTPS.** Без него любой сайт даёт
+`curl 77: mbedTLS: error reading CA cert file game:/cacert.pem` → `HTTP 0` → «render failed»
+(в `release/<версия>/cacert.pem` лежит актуальный бандл curl.se, ~185 КБ, 113 корней).
+При работающей сети браузер сам докачивает свежий в `game:/cacert-updated.pem` и дальше
+использует его; старый `cacert.pem` при этом всё равно должен лежать рядом как загрузочный.
 
 | кнопка | что делает |
 |---|---|
