@@ -902,8 +902,10 @@ struct engine {
     /* Масштаб под экран: если содержимое шире вьюпорта (упор в min-width у десктопных
      * сеток — как у MDN), страницу надо СЖАТЬ, а не обрезать: иначе текст и таблицы
      * выползают за 1280 px и наезжают друг на друга. */
-    static float snap(float s)   /* scale = min(fit, 1.0), шаг 0.25 */
+    static float snap(float s)   /* scale = min(1.5, fit), шаг 0.25; 1.5 заполняет экран при вьюпорте canvas/1.5 */
     {
+        if (s >= 1.5f) return 1.5f;
+        if (s >= 1.25f) return 1.25f;
         if (s >= 1.0f) return 1.0f;
         if (s >= 0.75f) return 0.75f;
         if (s >= 0.5f) return 0.5f;
@@ -927,12 +929,12 @@ struct engine {
                 ++beyond;
         log("layout: fit probe right=%.0f vp=%.0f beyond=%u", right, vp, beyond);
         if (right <= vp * 1.02)
-            return 1.0f;            /* влезает без сжатия: scale=1, ничего не смещаем */                        /* влезает при выбранном zoom — не трогаем */
+            return 1.5f * zoom;     /* влезает: заполняем всю ширину экрана (вьюпорт = canvas/1.5) */                        /* влезает при выбранном zoom — не трогаем */
         /* Иначе — сжимаем ВСЮ страницу так, чтобы самое широе место ровно вошло в
          * ширину экрана. right в CSS-пикселях, screen в пикселях поверхности, значит
          * scale = screen / right. zoom остаётся только потолком (не увеличиваем). */
-        double scale = static_cast<double>(canvas_width) / (right > 1.0 ? right : 1.0);
-        if (scale > 1.0) scale = 1.0;                       /* дальше нечитаемо: лучше край, чем каша */
+        double scale = static_cast<double>(canvas_width) / (right > 1.0 ? right : 1.0) * zoom;
+        if (scale > 1.5 * zoom) scale = 1.5 * zoom;                       /* дальше нечитаемо: лучше край, чем каша */
         return snap(static_cast<float>(scale));
     }
 
@@ -1533,7 +1535,7 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         e->load = load_css;
         e->fetch_image = load_image;
         e->base = url ? url : "";
-        e->zoom = 1.0f;   /* Test85: viewport фиксирован, масштаб = scale= min(fit,1.0) с шагом 0.25 */
+        e->zoom = zoom_from_percent();
         /* Вектор растеризуем сразу под конечный размер экрана. */
         browser_image_set_svg_scale(1.5f * e->zoom);
 
