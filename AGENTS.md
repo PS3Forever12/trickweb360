@@ -54,7 +54,13 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 Релиз: скопировать `build-release/TrickWeb360.xex` → `<release>/default.xex`, положить рядом
 `reader.ttf web-bold.ttf web-italic.ttf web-bolditalic.ttf web-mono.ttf` (из
 `gui-sources/assets/`), `sha256sum default.xex > default.xex.sha256`, переключить
-`ln -sfn TestNN-<name> /mnt/d/1/XB360-WEB-RELEASE/latest`. Образцы: `tools/package-test6[2-7].sh`.
+`ln -sfn TestNN-<name> /mnt/d/1/XB360-WEB-RELEASE/latest`. Образцы: `tools/package-test6[2-9].sh`,
+`tools/package-test70.sh`.
+
+**Зеркало на GitHub** (публичный репозиторий `PS3Forever12/trickweb360`, ветка `main`): после
+каждого нового теста — `export GH_TOKEN=…` и `bash tools/push-github.sh "TestNN: …"`. Скрипт
+коммитит `AGENTS.md docs gui-sources scripts tools release cmake` и пушит, токен в
+`.git/config` не оставляет. Ссылки для нейросетей — `docs/ONLINE.md`.
 
 Хост-тесты (x86, быстро проверить парсер/шрифты до сборки на консоль):
 `tools/host_count.cpp`, `tools/host_stages.cpp`, `tools/host_png.cpp` линкуются с
