@@ -2712,9 +2712,15 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 atomic_store(&layout_abort, true);
                 submit = false;
                 screen_submit = false;
+                /* Test71: возврат на тот экран, откуда пользователь и нажал A —
+                 * иначе он оказывается на экране браузера, где второе нажатие A
+                 * уже ни к чему не приводит. */
+                if (last_browser_origin != SCREEN_HOME && last_browser_origin != SCREEN_BROWSER)
+                    screen = last_browser_origin;
                 snprintf(page_hint, sizeof(page_hint), "Stopping the current load...  press A again");
                 page_hint_until = monotonic_ms() + 2500;
-                xsdk_log_write("input: navigation refused, worker still busy url=%s", nav->url);
+                xsdk_log_write("input: navigation refused, worker still busy url=%s screen=%d",
+                               nav->url, (int)screen);
             }
         }
         if (submit) {

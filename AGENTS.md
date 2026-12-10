@@ -93,7 +93,7 @@ python3 scripts/verify-xb360.py build-release/TrickWeb360.xex build-release/Tric
 | Test68-a-queue | A во время загрузки не молчит (очередь), B обрывает сетевые запросы layout | `b200179dfdd73116…` |
 | Test69-speed-images | `markup_prune.c` (−19…−47 % байт, −17…−24 % парса), кэш глифов (скролл ×1,4–2,4), стек навигации 4 МБ, GIF через libnsgif и BMP через libnsbmp | `63eba5c7bdab2e2d…` |
 | Test70-cancel-fix | отмена вместо очереди A (+ запрет второго потока на тот же `nav`, флаг ставится до `pthread_create`), честный `parse_ms`, `css_deadline` удалён, memguard без потолка 2 МБ | `455c46a1b3a6982b…` |
-| **Test71-ffmpeg-css** | H.264 через FFmpeg (Baseline/Main/High) поверх API h264bsd без правки `video_mp4.c`; санитайзер CSS `markup_css_sanitize()` (MDN: parse 1043→305 мс на x86); лимит CSS 18 файлов/1 МБ; очередь A удалена совсем (A = отмена); verbatim-стек в pruner; HLS принимает Main/High | `85ba45863f274803…` |
+| **Test71-ffmpeg-css** | H.264 через FFmpeg (Baseline/Main/High) поверх API h264bsd без правки `video_mp4.c`; санитайзер CSS `markup_css_sanitize()` (MDN: parse 1043→305 мс на x86); лимит CSS 18 файлов/1 МБ; очередь A удалена совсем (A = отмена); verbatim-стек в pruner; HLS принимает Main/High | `7efd6fa8af70a9cf…` |
 
 Размер XEX вырос 9,11 МБ → 11,35 МБ (PlutoVG + HarfBuzz + WOFF2). 211 проверенных страниц образа.
 

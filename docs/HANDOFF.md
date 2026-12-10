@@ -5,7 +5,7 @@
 ## Состояние на момент передачи
 
 - Текущий релиз: `/mnt/d/1/XB360-WEB-RELEASE/latest` → `Test71-ffmpeg-css`
-  (`default.xex` 11 296 768 байт, sha256 `85ba45863f2748035578d82fa9f8854aaebff1d90f318943b81cbf878ae13fdc`)
+  (`default.xex` 11 296 768 байт, sha256 `7efd6fa8af70a9cf54f31f2181078f8844f1a3e021a12e239260750e137ed8dd`)
   Внутри: H.264 через FFmpeg (Baseline/Main/High) без правки `video_mp4.c`; санитайзер CSS
   (настоящая причина 60–90 с на MDN); лимит CSS 18 файлов/1 МБ; ОЧЕРЕДЬ A УДАЛЕНА
   (A во время загрузки = отмена); verbatim-стек в pruner; HLS принимает Main/High

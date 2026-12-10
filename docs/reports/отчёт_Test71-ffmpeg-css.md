@@ -5,7 +5,7 @@
 
 ```
 default.xex   11 296 768 байт
-sha256        85ba45863f2748035578d82fa9f8854aaebff1d90f318943b81cbf878ae13fdc
+sha256        7efd6fa8af70a9cf54f31f2181078f8844f1a3e021a12e239260750e137ed8dd
 XEX2, PowerPC big-endian, 210 проверенных страниц образа — digests match
 ```
 
