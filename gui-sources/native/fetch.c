@@ -202,7 +202,10 @@ static JSValue response_value(JSContext *ctx, const struct page *page)
     if (JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, (int)page->status)) < 0 ||
         JS_SetPropertyStr(ctx, result, "url", JS_NewString(ctx, page->effective_url)) < 0 ||
         JS_SetPropertyStr(ctx, result, "body", JS_NewStringLen(ctx, page->body ? page->body : "", page->size)) < 0 ||
-        JS_SetPropertyStr(ctx, result, "type", JS_NewString(ctx, page->media_type)) < 0) {
+        JS_SetPropertyStr(ctx, result, "type", JS_NewString(ctx, page->media_type)) < 0 ||
+        JS_SetPropertyStr(ctx, result, "headers", JS_NewString(ctx, page->response_headers ? page->response_headers : "")) < 0 ||
+        JS_SetPropertyStr(ctx, result, "bytes", JS_NewArrayBufferCopy(ctx,
+            (const uint8_t *)(page->body ? page->body : ""), page->size)) < 0) {
         JS_FreeValue(ctx, result);
         return JS_EXCEPTION;
     }
@@ -274,6 +277,20 @@ void script_fetch_close(struct script_fetch *state)
     free(state);
 }
 
+static JSValue parse_json(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv)
+{
+    (void)self;
+    if (!argc)
+        return JS_ThrowTypeError(ctx, "Missing JSON body");
+    size_t size;
+    const char *text = JS_ToCStringLen(ctx, &size, argv[0]);
+    if (!text)
+        return JS_EXCEPTION;
+    JSValue result = JS_ParseJSON(ctx, text, size, "<response>");
+    JS_FreeCString(ctx, text);
+    return result;
+}
+
 struct script_fetch *script_fetch_open(JSContext *ctx, const char *document, const char *ca_file)
 {
     if (!document || strlen(document) >= sizeof(((struct request *)0)->document) ||
@@ -300,9 +317,10 @@ struct script_fetch *script_fetch_open(JSContext *ctx, const char *document, con
     JSValue start = JS_NewCFunctionData(ctx, start_request, 3, (int)class_id, 1, &holder);
     JSValue global = JS_GetGlobalObject(ctx);
     const int installed = JS_SetPropertyStr(ctx, global, "__startFetch", start);
+    const int parser = JS_SetPropertyStr(ctx, global, "__fetchParseJSON", JS_NewCFunction(ctx, parse_json, "__fetchParseJSON", 1));
     JS_FreeValue(ctx, global);
     JS_FreeValue(ctx, holder);
-    if (installed < 0)
+    if (installed < 0 || parser < 0)
         goto fail;
     return state;
 

@@ -16,6 +16,7 @@ struct page {
     char media_type[64];
     char effective_url[512];
     char content_encoding[32];
+    char *response_headers;
 };
 
 int transport_start(void);

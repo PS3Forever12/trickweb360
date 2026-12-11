@@ -564,6 +564,30 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
             strcpy(page->effective_url, effective);
     }
 
+    if (status == CURLE_OK && request && request->script_origin) {
+        enum { HEADERS_LIMIT = 8192 };
+        page->response_headers = calloc(1, HEADERS_LIMIT);
+        if (!page->response_headers)
+            status = CURLE_OUT_OF_MEMORY;
+        else {
+            size_t used = 0;
+            struct curl_header *header = NULL;
+            while ((header = curl_easy_nextheader(curl, CURLH_HEADER, -1, header))) {
+                if (!strcasecmp(header->name, "Set-Cookie") || !strcasecmp(header->name, "Set-Cookie2"))
+                    continue;
+                size_t name = strlen(header->name), value = strlen(header->value);
+                if (name + value + 3 >= HEADERS_LIMIT - used)
+                    break;
+                memcpy(page->response_headers + used, header->name, name);
+                used += name;
+                page->response_headers[used++] = ':';
+                memcpy(page->response_headers + used, header->value, value);
+                used += value;
+                page->response_headers[used++] = '\n';
+            }
+        }
+    }
+
     if (status == CURLE_OK) {
         struct curl_header *encoding = NULL;
         if (curl_easy_header(curl, "Content-Encoding", 0, CURLH_HEADER, -1, &encoding) == CURLHE_OK)
@@ -1223,6 +1247,7 @@ void free_page(struct page *page)
         if (page->video_path[0])
             remove(page->video_path);
     }
+    free(page->response_headers);
     free(page->body);
     *page = (struct page){0};
 }
