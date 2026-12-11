@@ -129,6 +129,10 @@ static void preview(struct page *page, char result[PAGE_TEXT_BYTES],
     }
 }
 
+#ifdef XB360_LAYOUT_HTMLAYOUT
+#include "form_submission.h"
+#endif
+
 struct navigation {
     char url[512];
     char result[PAGE_TEXT_BYTES];
@@ -144,6 +148,9 @@ struct navigation {
     struct live_markup *live;
     char live_event[16];
     bool live_timer;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+    struct form_submission pending_form;
+#endif
 #endif
 #ifdef XB360_VIDEO
     struct browser_video *video;
@@ -678,6 +685,11 @@ static void *navigate(void *context)
 {
     struct navigation *nav = context;
     nav->requested = false;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+    const bool native_post = nav->pending_form.post;
+#else
+    const bool native_post = false;
+#endif
 #ifdef XB360_LAYOUT
     if (nav->live_event[0] || nav->live_timer) {
         const bool timer = nav->live_timer;
@@ -978,7 +990,7 @@ static void *navigate(void *context)
     }
 #ifdef XB360_LEXBOR
     static const char search_prefix[] = "https://www.google.com/search?q=";
-    if (!stream && !strncmp(address, search_prefix, sizeof(search_prefix) - 1)) {
+    if (!native_post && !stream && !strncmp(address, search_prefix, sizeof(search_prefix) - 1)) {
         refresh_browser_ca();
         load_search_results(nav, address, address + sizeof(search_prefix) - 1);
         strcpy(nav->url, address);
@@ -1002,8 +1014,23 @@ static void *navigate(void *context)
         goto copy_address;
     }
 #endif
-    if (fetch_browser_page(address, address_capacity, try_www, browser_ca_file(),
-                           &page, error, sizeof(error), &nav->downloaded)) {
+    int network_error;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+    if (native_post) {
+        nav->pending_form.request.cancel = &nav->cancel;
+        network_error = transport_web_request(address, browser_ca_file(), &nav->pending_form.request,
+                                              &page, error, sizeof(error));
+        form_submission_free(&nav->pending_form);
+        if (!network_error && page.effective_url[0])
+            snprintf(address, sizeof(address), "%s", page.effective_url);
+        site_mode = true;
+    } else
+#endif
+        network_error = fetch_browser_page(address, address_capacity, try_www, browser_ca_file(),
+                                           &page, error, sizeof(error), &nav->downloaded);
+    if (network_error) {
+        if (native_post)
+            snprintf(error, sizeof(error), "Form submission failed");
         snprintf(nav->result, sizeof(nav->result), "Network error: %s", error);
         DbgPrint("TrickWeb360 network error: %s\n", error);
     } else {
@@ -1026,7 +1053,7 @@ static void *navigate(void *context)
         memcpy(nav->effective_url, page.effective_url, sizeof(nav->effective_url));
         nav->status = page.status;
 #ifdef XB360_LEXBOR
-        if (duckduckgo_search_address(address) && search_challenge_status(page.status)) {
+        if (!native_post && duckduckgo_search_address(address) && search_challenge_status(page.status)) {
             xsdk_log_write("search: provider=ddg challenge HTTP %ld -> retry once", page.status);
             free_page(&page);
             search_challenge_pause();
@@ -1049,13 +1076,13 @@ static void *navigate(void *context)
          * 3) pspx Security Check: решаем PoW (_gate_init/_gate_challenge);
          * 4) DuckDuckGo anomaly: переходим на DDG Lite, затем на Bing. */
 #ifdef XB360_LEXBOR
-        if (page_is_rate_limited(&page)) {
+        if (!native_post && page_is_rate_limited(&page)) {
             xsdk_log_write("rate: HTTP %ld url=%s -> пауза 4 с", page.status, address);
             gate_pause_ms(4000);
             refetch_page(address, address_capacity, try_www, &page, error, sizeof(error),
                          nav, "rate: retry");
         }
-        if (page_is_js_gate(&page)) {
+        if (!native_post && page_is_js_gate(&page)) {
             char next[BROWSER_URL_BYTES];
             bool handled = false;
             if (url_needs_trailing_slash(address, next, sizeof(next))) {
@@ -1334,9 +1361,14 @@ copy_address:
 #endif
     snprintf(nav->url, sizeof(nav->url), "%s%s%s%s%s", site_mode ? "site:" : "", scripts ? "js:" : "", text_mode ? "text:" : "", stream ? "stream:" : "", address);
 report:
-    xsdk_log_write_bytes(nav->result, strlen(nav->result));
-    xsdk_log_write_bytes("\n", 1);
+    if (!native_post) {
+        xsdk_log_write_bytes(nav->result, strlen(nav->result));
+        xsdk_log_write_bytes("\n", 1);
+    }
 done:
+#ifdef XB360_LAYOUT_HTMLAYOUT
+    form_submission_free(&nav->pending_form);
+#endif
     atomic_store(&nav->done, true);
     atomic_store(&nav->alive, false);
     return NULL;
@@ -1605,7 +1637,7 @@ static const char *const command_names[COMMAND_COUNT] = {
     "Images: on/off", "Page zoom"
 };
 static const char keys[] =
-    "abcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
+    "abcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%ABCDEFGHIJKLMNOPQRSTUVWXYZ \"\\<>^{}|`";
 
 struct browser_tab {
     struct navigation nav;
@@ -2131,6 +2163,10 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
     bool system_keyboard = !mode.is_interlaced && width >= 852 && height >= 480;
     char entry[BROWSER_URL_BYTES] = {0};
     bool form_entry = false;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+    lxb_dom_node_t *editing_control = NULL;
+    bool password_entry = false;
+#endif
 #ifdef XB360_LAYOUT
     uint64_t next_timer_poll = 0;
 #endif
@@ -2331,7 +2367,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 pressed &= ~(INPUT_GAMEPAD_BACK | INPUT_GAMEPAD_B);
             }
         } else {
-            if (pressed & (INPUT_GAMEPAD_BACK | INPUT_GAMEPAD_B)) {
+            if (panel != KEYBOARD && (pressed & (INPUT_GAMEPAD_BACK | INPUT_GAMEPAD_B))) {
                 if (working) {
                     atomic_store(&nav->cancel, true);
                     atomic_store(&layout_abort, true);
@@ -2424,6 +2460,20 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 panel = PAGE;
         } else if (!working && panel == KEYBOARD) {
             size_t length = strlen(entry);
+#ifdef XB360_LAYOUT_HTMLAYOUT
+            if (editing_control && (pressed & (INPUT_GAMEPAD_START | INPUT_GAMEPAD_BACK))) {
+                if ((pressed & INPUT_GAMEPAD_START) && form_control_set_value(editing_control, entry)) {
+                    const char *id = form_control_node_id(editing_control);
+                    if (nav->live && id)
+                        live_markup_set_form_value(nav->live, id, entry);
+                    browser_layout_repaint_form(nav->layout, &nav->image);
+                }
+                memset(entry, 0, sizeof(entry));
+                editing_control = NULL;
+                password_entry = false;
+                panel = PAGE;
+            } else
+#endif
             if (pressed & INPUT_GAMEPAD_BACK)
                 panel = PAGE;
             else if ((pressed & INPUT_GAMEPAD_START) && length) {
@@ -2543,10 +2593,31 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                             char href[BROWSER_URL_BYTES], target[BROWSER_URL_BYTES];
                             char id[16] = {0};
 #ifdef XB360_LAYOUT_HTMLAYOUT
-                            if (browser_layout_hit_search_field(nav->layout, x, y, nav->links.form.name,
+                            lxb_dom_node_t *control = browser_layout_form_node(nav->layout, x, y);
+                            enum form_control_kind kind = form_control_kind(control);
+                            if (kind == FORM_CONTROL_SUBMIT) {
+                                struct form_submission form;
+                                if (form_submission_from_button(control, nav->effective_url,
+                                                               nav->links.base_href, &form) && form.post) {
+                                    nav->pending_form = form;
+                                    snprintf(nav->url, sizeof(nav->url), "%s", form.url);
+                                    submit = true;
+                                } else {
+                                    form_submission_free(&form);
+                                    snprintf(page_hint, sizeof(page_hint), "Form unavailable. Use Search page for GET queries.");
+                                    page_hint_until = monotonic_ms() + 2500;
+                                }
+                            } else if (browser_layout_hit_search_field(nav->layout, x, y, nav->links.form.name,
                                                                nav->links.form.action)) {
                                 xsdk_log_write("input: A opens keyboard for page search field");
                                 action = SEARCH_PAGE;
+                            } else if (kind == FORM_CONTROL_TEXT || kind == FORM_CONTROL_PASSWORD) {
+                                editing_control = control;
+                                password_entry = kind == FORM_CONTROL_PASSWORD;
+                                form_entry = true;
+                                memset(entry, 0, sizeof(entry));
+                                key = 0;
+                                panel = KEYBOARD;
                             } else
 #endif
                             if (browser_layout_click_target(nav->layout, x, y, href, sizeof(href), id, sizeof(id))) {
@@ -2841,6 +2912,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 ++tab->history.current;
             if (!working) {
                 media_image_pending = false;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+                form_submission_free(&nav->pending_form);
+#endif
 #ifdef XB360_LAYOUT
                 nav->live_event[0] = 0;
 #endif
@@ -3078,6 +3152,15 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             hud_text((int32_t)width - PAGE_MARGIN - UI_X(38), UI_Y(120), 1, 0xFF9CAFC6, "Menu");
             if (!working) {
                 const char *url = panel == KEYBOARD ? entry : nav->url;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+                char masked[sizeof(entry)];
+                if (panel == KEYBOARD && password_entry) {
+                    const size_t length = strlen(entry);
+                    memset(masked, '*', length);
+                    masked[length] = 0;
+                    url = masked;
+                }
+#endif
                 char address_label[129];
                 int limit = ((int)width - 2 * PAGE_MARGIN - UI_X(305)) / XSDK_TEXT_CELL_WIDTH;
                 if (limit > 128)

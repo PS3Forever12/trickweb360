@@ -32,6 +32,9 @@ void browser_layout_close(struct browser_layout *layout);
 bool browser_layout_scroll(struct browser_layout *layout, int delta, struct browser_image *image);
 int browser_layout_scroll_position(const struct browser_layout *layout);
 #ifdef XB360_LAYOUT_HTMLAYOUT
+struct lxb_dom_node *browser_layout_form_node(struct browser_layout *layout, unsigned x, unsigned y);
+bool browser_layout_repaint_form(struct browser_layout *layout, struct browser_image *image);
+
 bool browser_layout_composite_layers(const struct browser_layout *layout,
                                      const struct browser_image **base,
                                      const struct browser_image **overlay);

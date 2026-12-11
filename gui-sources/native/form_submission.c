@@ -88,6 +88,69 @@ static bool same(const char *text, const char *expected)
     return text && !strcasecmp(text, expected);
 }
 
+enum form_control_kind form_control_kind(lxb_dom_node_t *node)
+{
+    if ((!tag(node, LXB_TAG_INPUT) && !tag(node, LXB_TAG_TEXTAREA) && !tag(node, LXB_TAG_BUTTON)) ||
+        disabled(node))
+        return FORM_CONTROL_NONE;
+    const char *type = attr(node, "type");
+    if (tag(node, LXB_TAG_BUTTON))
+        return same(type, "button") || same(type, "reset") ? FORM_CONTROL_NONE : FORM_CONTROL_SUBMIT;
+    if (tag(node, LXB_TAG_INPUT) && same(type, "submit"))
+        return FORM_CONTROL_SUBMIT;
+    if (has_attr(node, "readonly"))
+        return FORM_CONTROL_NONE;
+    if (tag(node, LXB_TAG_INPUT) && same(type, "password"))
+        return FORM_CONTROL_PASSWORD;
+    if (tag(node, LXB_TAG_TEXTAREA) || !type || !*type || same(type, "text") ||
+        same(type, "email") || same(type, "search") || same(type, "tel") || same(type, "url"))
+        return FORM_CONTROL_TEXT;
+    return FORM_CONTROL_NONE;
+}
+
+const char *form_control_node_id(lxb_dom_node_t *node)
+{
+    return attr(node, "data-xbw-node");
+}
+
+bool form_control_set_value(lxb_dom_node_t *node, const char *value)
+{
+    const enum form_control_kind kind = form_control_kind(node);
+    if ((kind != FORM_CONTROL_TEXT && kind != FORM_CONTROL_PASSWORD) || strlen(value) >= 512)
+        return false;
+    if (tag(node, LXB_TAG_TEXTAREA))
+        return lxb_dom_node_text_content_set(node, (const lxb_char_t *)value, strlen(value)) == LXB_STATUS_OK;
+    return lxb_dom_element_set_attribute(lxb_dom_interface_element(node),
+        (const lxb_char_t *)"value", 5, (const lxb_char_t *)value, strlen(value)) != NULL;
+}
+
+bool form_submission_from_button(lxb_dom_node_t *submitter, const char *document_url,
+                                 const char *base_href, struct form_submission *out)
+{
+    *out = (struct form_submission){0};
+    if (form_control_kind(submitter) != FORM_CONTROL_SUBMIT)
+        return false;
+    const char *owner = attr(submitter, "form");
+    lxb_dom_node_t *form = submitter->parent;
+    if (owner) {
+        lxb_dom_node_t *root = submitter;
+        while (root->parent)
+            root = root->parent;
+        form = NULL;
+        for (lxb_dom_node_t *node = root; node; node = next_in(node, root)) {
+            const char *id = attr(node, "id");
+            if (id && !strcmp(owner, id)) {
+                form = node;
+                break;
+            }
+        }
+    } else {
+        while (form && !tag(form, LXB_TAG_FORM))
+            form = form->parent;
+    }
+    return form_submission_prepare(form, submitter, document_url, base_href, out);
+}
+
 static bool add_field(struct form_submission *out, const char *name, const char *value, size_t *left)
 {
     if (!value)

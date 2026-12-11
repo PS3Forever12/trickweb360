@@ -1015,7 +1015,8 @@ struct engine {
 
             /* узел уже пристёгнут выше (сразу после создания) */
             ++nodes;
-            build_tree(n, child, next_base, depth + 1);
+            if (tag != "textarea")
+                build_tree(n, child, next_base, depth + 1);
         }
         return true;
     }
@@ -1401,13 +1402,14 @@ struct engine {
         }
 
         const auto *control = static_cast<const node_ref *>(hl_node_get_userdata(n));
-        if (!hidden && control && control->tag == "input" && c.width > 0 && c.height > 0) {
-            const std::string type = attribute(control->dom, "type");
+        if (!hidden && control && (control->tag == "input" || control->tag == "textarea") && c.width > 0 && c.height > 0) {
+            const bool textarea = control->tag == "textarea";
+            const std::string type = textarea ? "" : attribute(control->dom, "type");
             const bool button = type == "submit" || type == "reset" || type == "button";
             if (button || type.empty() || type == "text" || type == "search" ||
                 type == "email" || type == "url" || type == "tel" || type == "password" ||
                 type == "number") {
-                std::string label = attribute(control->dom, "value");
+                std::string label = textarea ? text_of(control->dom) : attribute(control->dom, "value");
                 text_ctx label_style = text;
                 if (type == "password" && !label.empty())
                     label.assign(std::min<size_t>(label.size(), 64), '*');
@@ -2157,6 +2159,52 @@ extern "C" int browser_layout_scroll_position(const struct browser_layout *layou
 {
     const engine *e = reinterpret_cast<const engine *>(layout);
     return e ? e->scroll : 0;
+}
+
+extern "C" lxb_dom_node_t *browser_layout_form_node(struct browser_layout *layout, unsigned x, unsigned y)
+{
+    auto *e = reinterpret_cast<engine *>(layout);
+    if (!e || !e->doc || x >= e->canvas_width || y >= e->canvas_height)
+        return nullptr;
+    const float scale = e->display_scale > 0.01f ? e->display_scale : 1.0f;
+    hl_node *hit = hl_document_hit_test_viewport(e->doc, x / scale, y / scale, 0.0f, e->scroll / scale);
+    for (hl_node *node = hit; node; node = hl_node_parent(node)) {
+        const auto *ref = static_cast<const node_ref *>(hl_node_get_userdata(node));
+        if (ref && (ref->tag == "input" || ref->tag == "textarea" || ref->tag == "button"))
+            return ref->dom;
+    }
+    return nullptr;
+}
+
+extern "C" bool browser_layout_repaint_form(struct browser_layout *layout, struct browser_image *image)
+{
+    auto *e = reinterpret_cast<engine *>(layout);
+    if (!e || !e->canvas || !image)
+        return false;
+    try {
+        e->items.clear();
+        e->sequence = 0;
+        e->flow_bottom = 0;
+        const float clip[] = {0, 0, 1e6f, 1e6f};
+        engine::text_ctx initial;
+        e->collect(hl_document_get_root(e->doc), clip, 0, 0, 0, 0, initial, false, false);
+        e->apply_fit_scale();
+        e->sort_items();
+#ifdef XB360_LAYOUT_HTMLAYOUT
+        e->base_image = {};
+        e->overlay_image = {};
+        std::vector<uint32_t>().swap(e->composite_base);
+        std::vector<uint32_t>().swap(e->composite_overlay);
+        e->layer_memory.release();
+        e->overlay_dirty = true;
+        e->init_composite_layers();
+#endif
+        e->paint();
+        ++image->revision;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 extern "C" bool browser_layout_hit_search_field(struct browser_layout *layout, unsigned x, unsigned y,

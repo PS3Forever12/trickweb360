@@ -13,6 +13,13 @@ struct form_submission {
     size_t count;
 };
 
+enum form_control_kind { FORM_CONTROL_NONE, FORM_CONTROL_TEXT, FORM_CONTROL_PASSWORD, FORM_CONTROL_SUBMIT };
+enum form_control_kind form_control_kind(lxb_dom_node_t *node);
+const char *form_control_node_id(lxb_dom_node_t *node);
+bool form_control_set_value(lxb_dom_node_t *node, const char *value);
+bool form_submission_from_button(lxb_dom_node_t *submitter, const char *document_url,
+                                 const char *base_href, struct form_submission *out);
+
 bool form_submission_prepare(lxb_dom_node_t *form, lxb_dom_node_t *submitter,
                              const char *document_url, const char *base_href,
                              struct form_submission *out);
