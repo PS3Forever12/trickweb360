@@ -83,7 +83,7 @@ constexpr size_t picture_byte_limit = 48u * 1024 * 1024;
 /* ---------- шрифты ---------- */
 
 enum typeface_kind {
-    TYPEFACE_REGULAR, TYPEFACE_BOLD, TYPEFACE_ITALIC, TYPEFACE_BOLD_ITALIC, TYPEFACE_MONO,
+    TYPEFACE_REGULAR, TYPEFACE_BOLD, TYPEFACE_ITALIC, TYPEFACE_BOLD_ITALIC, TYPEFACE_MONO, TYPEFACE_FALLBACK,
     TYPEFACE_COUNT
 };
 
@@ -136,7 +136,7 @@ static bool ensure_fonts()
     g_fonts.loaded = true;
     static const char *const paths[TYPEFACE_COUNT] = {
         "game:/reader.ttf", "game:/web-bold.ttf", "game:/web-italic.ttf",
-        "game:/web-bolditalic.ttf", "game:/web-mono.ttf"
+        "game:/web-bolditalic.ttf", "game:/web-mono.ttf", "game:/web-fallback.ttf"
     };
     const clock::time_point started = clock::now();
     for (int i = 0; i < TYPEFACE_COUNT; ++i)
@@ -440,6 +440,18 @@ struct engine {
         return stbtt_ScaleForMappingEmToPixels(&faces[face].info, size != 0.0f ? size : 16.0f);
     }
 
+    int face_for_codepoint(int preferred, unsigned cp) const
+    {
+        if (stbtt_FindGlyphIndex(&faces[preferred].info, static_cast<int>(cp)))
+            return preferred;
+        for (const int candidate : {TYPEFACE_REGULAR, TYPEFACE_FALLBACK}) {
+            if (candidate != preferred && faces[candidate].ready &&
+                stbtt_FindGlyphIndex(&faces[candidate].info, static_cast<int>(cp)))
+                return candidate;
+        }
+        return preferred;
+    }
+
     float advance(int face, unsigned cp, float size)
     {
         if (face < 0 || !faces[face].ready)
@@ -475,7 +487,8 @@ struct engine {
 
     float measure(const char *text, size_t length, const char *family, float size, const char *weight)
     {
-        int face = face_for(family, weight);
+        const int preferred = face_for(family, weight);
+        int previous_face = -1;
         float sum = 0.0f;
         unsigned previous = 0;
         const char *at = text, *end = text + length;
@@ -485,7 +498,11 @@ struct engine {
                 cp = ' ';
             if (cp < 32)
                 continue;
-            sum += kern(face, previous, cp, size) + advance(face, cp, size);
+            const int face = face_for_codepoint(preferred, cp);
+            if (previous_face == face)
+                sum += kern(face, previous, cp, size);
+            sum += advance(face, cp, size);
+            previous_face = face;
             previous = cp;
         }
         return sum;
@@ -1364,6 +1381,8 @@ struct engine {
     {
         int x0 = std::max(ix0, x), y0 = std::max(iy0, y);
         int x1 = std::min(ix1, x + w), y1 = std::min(iy1, y + h);
+        if (x1 <= x0 || y1 <= y0)
+            return;
         unsigned alpha = color >> 24;
         for (int row = y0; row < y1; ++row) {
             uint32_t *line = canvas + static_cast<size_t>(row) * canvas_width;
@@ -1413,6 +1432,7 @@ struct engine {
         int baseline = static_cast<int>(item.y) - off + ascent_pixels;
         float pen_x = item.x;
         unsigned previous = 0;
+        int previous_face = -1;
         const char *at = item.text.c_str(), *end = at + item.text.size();
         while (at < end) {
             unsigned cp = decode_utf8(at, end);
@@ -1420,12 +1440,15 @@ struct engine {
                 cp = ' ';
             if (cp < 32)
                 continue;
-            pen_x += kern(item.face, previous, cp, item.size);
+            const int face = face_for_codepoint(item.face, cp);
+            if (previous_face == face)
+                pen_x += kern(face, previous, cp, item.size);
+            previous_face = face;
             previous = cp;
-            if (cp == ' ') { pen_x += advance(item.face, cp, item.size); continue; }
-            const glyph *g = glyph_for(item.face, cp, size);
+            if (cp == ' ') { pen_x += advance(face, cp, item.size); continue; }
+            const glyph *g = glyph_for(face, cp, size);
             int gx = static_cast<int>(std::round(pen_x)) + (g ? g->xoff : 0);
-            pen_x += advance(item.face, cp, item.size);
+            pen_x += advance(face, cp, item.size);
             if (!g)
                 continue;
             int gy = baseline + g->yoff;
