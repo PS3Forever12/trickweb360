@@ -5,7 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { FETCH_LIMIT = 32, POST_LIMIT = 256 * 1024 };
+/* Bound completed response buffers to 8 MiB across documents. */
+enum { FETCH_LIMIT = 16, POST_LIMIT = 256 * 1024 };
 
 struct request {
     struct request *next;

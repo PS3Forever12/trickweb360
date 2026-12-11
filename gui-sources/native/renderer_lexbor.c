@@ -612,16 +612,20 @@ void render_html_with_styles(const char *html, size_t length, char *out, size_t 
     render_document(html, length, out, capacity, links, scripts, styles, script_source, context);
 }
 
-enum { LAYOUT_MARKUP_LIMIT = 48 * 1024 };
+enum {
+    LAYOUT_MARKUP_LIMIT = 48 * 1024,
+    LIVE_MARKUP_LIMIT = 256 * 1024,
+    LIVE_SNAPSHOT_LIMIT = 512 * 1024
+};
 struct markup_output {
     char *text;
-    size_t written;
+    size_t written, capacity;
 };
 
 static lxb_status_t append_markup(const lxb_char_t *data, size_t length, void *context)
 {
     struct markup_output *out = context;
-    if (length >= LAYOUT_MARKUP_LIMIT - out->written)
+    if (length >= out->capacity - out->written)
         return LXB_STATUS_ERROR;
     memcpy(out->text + out->written, data, length);
     out->written += length;
@@ -638,7 +642,7 @@ char *render_html_scripted_markup(const char *html, size_t length, size_t *writt
     lxb_html_document_t *document = lxb_html_document_create();
     if (!document)
         return NULL;
-    struct markup_output out = {0};
+    struct markup_output out = {.capacity = LAYOUT_MARKUP_LIMIT};
     if (lxb_html_document_parse(document, (const lxb_char_t *)html, length) == LXB_STATUS_OK) {
         browser_run_scripts(document, load, context);
         out.text = malloc(LAYOUT_MARKUP_LIMIT);
@@ -662,7 +666,7 @@ struct live_markup {
 
 struct live_markup *live_markup_open(const char *html, size_t length, browser_resource_loader load, void *context, const char *address)
 {
-    if (!html || !length || length >= LAYOUT_MARKUP_LIMIT)
+    if (!html || !length || length >= LIVE_MARKUP_LIMIT)
         return NULL;
     struct live_markup *page = calloc(1, sizeof(*page));
     if (!page)
@@ -684,7 +688,7 @@ struct live_markup *live_markup_open(const char *html, size_t length, browser_re
 char *live_markup_snapshot(struct live_markup *page, size_t *written)
 {
     *written = 0;
-    struct markup_output out = {.text = malloc(LAYOUT_MARKUP_LIMIT)};
+    struct markup_output out = {.text = malloc(LIVE_SNAPSHOT_LIMIT), .capacity = LIVE_SNAPSHOT_LIMIT};
     if (!out.text)
         return NULL;
     if (lxb_html_serialize_tree_cb(lxb_dom_interface_node(page->document), append_markup, &out) != LXB_STATUS_OK) {

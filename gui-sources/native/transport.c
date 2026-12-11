@@ -72,7 +72,7 @@ void transport_stop(void)
 
 enum { MAX_BODY = 8 * 1024 * 1024 };
 
-enum request_kind { REQUEST_PAGE, REQUEST_BROWSER, REQUEST_CA, REQUEST_RESOURCE, REQUEST_CSS,
+enum request_kind { REQUEST_PAGE, REQUEST_BROWSER, REQUEST_CA, REQUEST_RESOURCE, REQUEST_CSS, REQUEST_MODULE,
                    REQUEST_IMAGE, REQUEST_GATE_INIT, REQUEST_GATE_CHALLENGE };
 
 struct response_body {
@@ -401,6 +401,8 @@ static const char *accept_header(enum request_kind kind)
         return "Accept: image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
     case REQUEST_CSS:
         return "Accept: text/css,*/*;q=0.1";
+    case REQUEST_MODULE:
+        return "Accept: text/javascript,application/javascript,*/*;q=0.1";
     case REQUEST_RESOURCE:
         return "Accept: */*";
     case REQUEST_GATE_INIT:
@@ -745,7 +747,7 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
         /* Один CSS современного сайта легко весит больше 256 КБ (Vite/webpack-бандлы),
          * а картинка-герой — больше 1 МБ.  Обрезка превращала страницу в огрызок. */
         .limit = kind == REQUEST_CSS ? 2 * 1024 * 1024 : kind == REQUEST_IMAGE ? 4 * 1024 * 1024 :
-                 (resource || (request && request->script_origin)) ? 256 * 1024 : MAX_BODY,
+                 resource ? 256 * 1024 : (request && request->script_origin) ? 512 * 1024 : MAX_BODY,
         .allow_video_file = kind == REQUEST_BROWSER, .downloaded = downloaded};
     struct curl_slist *headers = NULL;
     curl_mime *mime = NULL;
@@ -1287,15 +1289,61 @@ char *fetch_stylesheet(const char *document, const char *href, const char *ca_fi
     return fetch_resource(document, href, ca_file, size, RESOURCE_STYLE, 0);
 }
 
-bool transport_same_origin(const char *document, const char *resource)
+char *fetch_module_source(const char *document, const char *url, const char *ca_file,
+                          size_t *size, long timeout_ms, char *final_url, size_t final_capacity)
 {
-    return same_origin(document, resource);
-}
-
-char *fetch_script_timed(const char *document, const char *href, const char *ca_file,
-                         size_t *size, long timeout_ms)
-{
-    return fetch_resource(document, href, ca_file, size, RESOURCE_SCRIPT, timeout_ms);
+    *size = 0;
+    char origin[BROWSER_URL_BYTES], target[BROWSER_URL_BYTES], error[128];
+    if (timeout_ms <= 0 || !serialize_origin(document, origin, sizeof(origin)) ||
+        strlen(url) >= sizeof(target) ||
+        (!strncmp(origin, "https://", 8) && strncasecmp(url, "https://", 8)))
+        return NULL;
+    strcpy(target, url);
+    const struct web_request request = {
+        .method = WEB_REQUEST_GET,
+        .credentials = WEB_CREDENTIALS_SAME_ORIGIN,
+        .script_origin = document
+    };
+    const uint64_t started = gate_now_ms();
+    enum { MODULE_REDIRECTS = 4 };
+    for (unsigned hop = 0; hop <= MODULE_REDIRECTS; ++hop) {
+        const uint64_t elapsed = gate_now_ms() - started;
+        if (elapsed >= (uint64_t)timeout_ms)
+            return NULL;
+        char redirect[BROWSER_URL_BYTES] = "";
+        struct page page;
+        if (fetch_request(target, ca_file, NULL, REQUEST_MODULE, &request, &page, error, sizeof(error),
+                          NULL, redirect, sizeof(redirect), timeout_ms - (long)elapsed) != CURLE_OK)
+            return NULL;
+        if (page.status == 301 || page.status == 302 || page.status == 303 ||
+            page.status == 307 || page.status == 308) {
+            free_page(&page);
+            if (hop == MODULE_REDIRECTS || !redirect[0] || !same_origin(target, redirect))
+                return NULL;
+            strcpy(target, redirect);
+            continue;
+        }
+        const bool javascript = !strcasecmp(page.media_type, "text/javascript") ||
+                                !strcasecmp(page.media_type, "application/javascript") ||
+                                !strcasecmp(page.media_type, "application/ecmascript") ||
+                                !strcasecmp(page.media_type, "text/ecmascript");
+        if (page.status < 200 || page.status >= 300 || !javascript) {
+            free_page(&page);
+            return NULL;
+        }
+        const char *resolved = page.effective_url[0] ? page.effective_url : target;
+        if (strlen(resolved) >= final_capacity) {
+            free_page(&page);
+            return NULL;
+        }
+        strcpy(final_url, resolved);
+        char *source = page.body;
+        *size = page.size;
+        page.body = NULL;
+        free_page(&page);
+        return source;
+    }
+    return NULL;
 }
 
 char *fetch_script(const char *document, const char *href, const char *ca_file, size_t *size)

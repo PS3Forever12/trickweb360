@@ -62,7 +62,14 @@ struct script_run {
     lxb_dom_node_t *handles[DOM_HANDLES];
     size_t handle_count, dom_bytes, module_bytes;
     unsigned node_serial, module_count;
-    char address[BROWSER_URL_BYTES];
+    struct {
+        char requested[BROWSER_URL_BYTES], resolved[BROWSER_URL_BYTES];
+    } module_redirects[MODULE_LIMIT];
+    unsigned module_redirect_count;
+    char address[BROWSER_URL_BYTES], module_base[BROWSER_URL_BYTES];
+    struct import_mapping *mappings;
+    unsigned mapping_count;
+    bool entry_loading;
     uint64_t started, module_wait_ms;
     size_t allocated;
     uint64_t deadline;
@@ -445,18 +452,41 @@ static void clear_all_timers(struct script_run *run)
             JS_FreeValue(run->context, run->timers[i].callback);
 }
 
+#include "page_import_map.inc"
+
 static char *normalize_module(JSContext *ctx, const char *base, const char *name, void *opaque)
 {
-    const struct script_run *run = opaque;
+    struct script_run *run = opaque;
+    const bool entry = run->entry_loading;
+    run->entry_loading = false;
     char url[BROWSER_URL_BYTES];
-    const char *parent = !strncmp(base, "http://", 7) || !strncmp(base, "https://", 8) ? base : run->address;
-    if (!run->address[0] || (!strstr(name, "://") && name[0] != '/' &&
-                             strncmp(name, "./", 2) && strncmp(name, "../", 3)) ||
-        resolve_page_link(parent, name, url, sizeof(url)) || !transport_same_origin(run->address, url)) {
-        JS_ThrowTypeError(ctx, "Unsupported or cross-origin module specifier");
-        return NULL;
+    const char *parent = !strncmp(base, "http://", 7) || !strncmp(base, "https://", 8) ? base : run->module_base;
+    for (unsigned i = 0; i < run->module_redirect_count; ++i)
+        if (!strcmp(base, run->module_redirects[i].requested)) {
+            parent = run->module_redirects[i].resolved;
+            break;
+        }
+    const bool has_url = run->module_base[0] && url_specifier(name) &&
+                         !resolve_page_link(parent, name, url, sizeof(url));
+    const char *specifier = has_url ? url : name;
+    const struct import_mapping *mapping = entry ? NULL : find_mapping(run, parent, specifier);
+    if (!mapping && has_url)
+        return js_strdup(ctx, url);
+    if (mapping && mapping->target[0]) {
+        const char *suffix = specifier + strlen(mapping->key);
+        if (!*suffix)
+            return js_strdup(ctx, mapping->target);
+        /* Prevent a mapped package subpath from escaping its target directory. */
+        char joined[BROWSER_URL_BYTES];
+        const size_t prefix = strlen(mapping->target);
+        if (prefix + strlen(suffix) < sizeof(joined)) {
+            snprintf(joined, sizeof(joined), "%s%s", mapping->target, suffix);
+            if (!resolve_page_link(parent, joined, url, sizeof(url)) && !strncmp(url, mapping->target, prefix))
+                return js_strdup(ctx, url);
+        }
     }
-    return js_strdup(ctx, url);
+    JS_ThrowTypeError(ctx, "Unresolved or blocked module specifier");
+    return NULL;
 }
 
 static JSModuleDef *load_module(JSContext *ctx, const char *name, void *opaque)
@@ -472,25 +502,35 @@ static JSModuleDef *load_module(JSContext *ctx, const char *name, void *opaque)
     const uint64_t start = now_ms();
     const uint64_t remaining = MODULE_WAIT_MS - run->module_wait_ms;
     size_t size = 0;
-    char *source = fetch_script_timed(run->address, name, browser_ca_file(), &size,
-                                    (long)(remaining < MODULE_TRANSFER_MS ? remaining : MODULE_TRANSFER_MS));
+    char final_url[BROWSER_URL_BYTES];
+    char *source = fetch_module_source(run->address, name, browser_ca_file(), &size,
+        (long)(remaining < MODULE_TRANSFER_MS ? remaining : MODULE_TRANSFER_MS), final_url, sizeof(final_url));
     const uint64_t elapsed = now_ms() - start;
     run->module_wait_ms += elapsed;
     run->deadline += elapsed;
     if (!source || size > MODULE_BYTES - run->module_bytes) {
         free(source);
+        SCRIPT_LOG("module fetch rejected (network, CORS, MIME or source budget)");
         JS_ThrowTypeError(ctx, "Module fetch failed or exceeded its source budget");
         return NULL;
     }
     run->module_bytes += size;
+    if (strcmp(name, final_url)) {
+        const unsigned i = run->module_redirect_count++;
+        strcpy(run->module_redirects[i].requested, name);
+        strcpy(run->module_redirects[i].resolved, final_url);
+    }
     JSValue module = JS_Eval(ctx, source, size, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     free(source);
-    if (JS_IsException(module))
+    if (JS_IsException(module)) {
+        SCRIPT_LOG("module compilation failed");
         return NULL;
+    }
+    SCRIPT_LOG("module fetched and compiled");
     JSModuleDef *definition = JS_VALUE_GET_PTR(module);
     JSValue meta = JS_GetImportMeta(ctx, definition);
     int status = JS_IsException(meta) ? -1 :
-        JS_SetPropertyStr(ctx, meta, "url", JS_NewString(ctx, name));
+        JS_SetPropertyStr(ctx, meta, "url", JS_NewString(ctx, final_url));
     JS_FreeValue(ctx, meta);
     JS_FreeValue(ctx, module);
     return status < 0 ? NULL : definition;
@@ -510,8 +550,36 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     if (!root)
         return NULL;
     char *source = NULL;
+    const char *map_source = NULL;
+    size_t map_size = 0;
+    bool module_seen = false, base_seen = false;
+    char module_base[BROWSER_URL_BYTES] = "";
+    if (address)
+        snprintf(module_base, sizeof(module_base), "%s", address);
     for (lxb_dom_node_t *node = root->first_child; node && count < SCRIPT_LIMIT;) {
-        int type = script_type(node);
+        if (node->type == LXB_DOM_NODE_TYPE_ELEMENT && module_base[0] &&
+            !base_seen && node->local_name == LXB_TAG_BASE) {
+            const lxb_char_t *href = lxb_dom_element_get_attribute(lxb_dom_interface_element(node),
+                (const lxb_char_t *)"href", 4, NULL);
+            if (href && *href) {
+                base_seen = true;
+                resolve_page_link(address, (const char *)href, module_base, sizeof(module_base));
+            }
+        }
+        if (!module_seen && !map_source && node->type == LXB_DOM_NODE_TYPE_ELEMENT &&
+            node->local_name == LXB_TAG_SCRIPT && node->first_child &&
+            node->first_child->type == LXB_DOM_NODE_TYPE_TEXT) {
+            lxb_dom_element_t *element = lxb_dom_interface_element(node);
+            const lxb_char_t *kind = lxb_dom_element_get_attribute(element, (const lxb_char_t *)"type", 4, NULL);
+            if (kind && !strcasecmp((const char *)kind, "importmap") &&
+                !lxb_dom_element_has_attribute(element, (const lxb_char_t *)"src", 3)) {
+                const lexbor_str_t *text = &lxb_dom_interface_character_data(node->first_child)->data;
+                map_source = (const char *)text->data;
+                map_size = text->length;
+            }
+        }
+        const int type = script_type(node);
+        module_seen |= type == JS_EVAL_TYPE_MODULE;
         if (type >= 0) {
             lxb_dom_element_t *element = lxb_dom_interface_element(node);
             size_t href_size = 0, length = 0;
@@ -519,7 +587,16 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
                                                                     &href_size);
             char *download = NULL;
             const char *data = NULL;
-            if (href && load && href_size && href_size < BROWSER_URL_BYTES &&
+            char url[BROWSER_URL_BYTES] = "";
+            if (href && module_base[0] && href_size && href_size < sizeof(url) &&
+                !memchr(href, 0, href_size))
+                resolve_page_link(module_base, (const char *)href, url, sizeof(url));
+            if (type == JS_EVAL_TYPE_MODULE && href && url[0] &&
+                !lxb_dom_element_has_attribute(element, (const lxb_char_t *)"integrity", 9)) {
+                scripts[count].start = scripts[count].size = 0;
+                scripts[count].type = type;
+                strcpy(scripts[count++].url, url);
+            } else if (type != JS_EVAL_TYPE_MODULE && href && load && href_size && href_size < BROWSER_URL_BYTES &&
                 external < EXTERNAL_LIMIT && used < SOURCE_LIMIT - 1 &&
                 !memchr(href, 0, href_size) &&
                 !lxb_dom_element_has_attribute(element, (const lxb_char_t *)"integrity", 9)) {
@@ -541,9 +618,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
                 scripts[count].start = used;
                 scripts[count].size = length;
                 scripts[count].type = type;
-                scripts[count].url[0] = 0;
-                if (address && href)
-                    resolve_page_link(address, (const char *)href, scripts[count].url, sizeof(scripts[count].url));
+                strcpy(scripts[count].url, url);
                 ++count;
                 used += length + 1;
             }
@@ -591,6 +666,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     run->node_serial = serial;
     if (address)
         snprintf(run->address, sizeof(run->address), "%s", address);
+    snprintf(run->module_base, sizeof(run->module_base), "%s", module_base);
     run->started = now_ms();
     run->deadline = run->started + TIME_LIMIT_MS;
     run->dom_calls = DOM_CALL_LIMIT;
@@ -626,6 +702,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     JS_SetGCThreshold(runtime, 256 * 1024);
     run->context = ctx;
     JS_SetContextOpaque(ctx, run);
+    read_import_map(run, map_source, map_size);
     JSValue global = JS_GetGlobalObject(ctx);
     const char *const names[] = {"__has", "__text", "__setText", "__hidden", "__setHidden", "__class", "__setClass", "__nodeId", "__style", "__setStyle", "__getAttr", "__setAttr", "__removeAttr", "__value", "__setValue", "__validate"};
     for (int i = 0; i < (int)(sizeof(names) / sizeof(*names)); ++i)
@@ -750,13 +827,19 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
             char filename[BROWSER_URL_BYTES + 24];
             if (scripts[i].url[0])
                 snprintf(filename, sizeof(filename), "%s", scripts[i].url);
-            else if (run->address[0])
+            else if (run->module_base[0])
                 snprintf(filename, sizeof(filename), "%.*s#inline-%u",
-                         (int)strcspn(run->address, "#"), run->address, (unsigned)i);
+                         (int)strcspn(run->module_base, "#"), run->module_base, (unsigned)i);
             else
                 snprintf(filename, sizeof(filename), "<inline-%u>", (unsigned)i);
-            JSValue result = JS_Eval(ctx, source + scripts[i].start, scripts[i].size,
-                                     filename, scripts[i].type);
+            JSValue result;
+            if (scripts[i].type == JS_EVAL_TYPE_MODULE && !scripts[i].size) {
+                run->entry_loading = true;
+                result = JS_LoadModule(ctx, run->module_base, scripts[i].url, JS_UNDEFINED);
+                run->entry_loading = false;
+            } else {
+                result = JS_Eval(ctx, source + scripts[i].start, scripts[i].size, filename, scripts[i].type);
+            }
             if (JS_IsException(result))
                 free_exception(ctx);
             JS_FreeValue(ctx, result);
@@ -786,6 +869,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     clear_all_timers(run);
     JS_FreeContext(ctx);
     JS_FreeRuntime(runtime);
+    free(run->mappings);
     free(run);
     return NULL;
 }
@@ -1050,5 +1134,6 @@ void browser_script_close(struct script_run *run)
     JS_FreeValue(run->context, run->dispatch);
     JS_FreeContext(run->context);
     JS_FreeRuntime(run->runtime);
+    free(run->mappings);
     free(run);
 }
