@@ -2482,6 +2482,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             page_hint_until = monotonic_ms() + 2000;
             xsdk_log_write("input: A on page while loading url=%s", nav->url);
         } else if (!working) {
+#ifdef XB360_LAYOUT
+            const bool chrome_visible = !nav->layout || !nav->image.pixels;
+#else
+            const bool chrome_visible = true;
+#endif
             if (pressed & INPUT_GAMEPAD_A) {
                 xsdk_log_write("input: A page pointer=%d aimed=%d at=%d,%d panel=%d",
                                pointer.visible ? 1 : 0, pointer_aimed ? 1 : 0,
@@ -2503,7 +2508,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                         xsdk_log_write("click: A has no target (aimed=%d) links=%u",
                                        pointer_aimed ? 1 : 0, nav->links.count);
                     }
-                } else if (ui.address_visible && pointer.x >= PAGE_MARGIN && pointer.y >= 110 && pointer.y < 146) {
+                } else if (chrome_visible && ui.address_visible && pointer.x >= PAGE_MARGIN && pointer.y >= 110 && pointer.y < 146) {
                     unsigned offset = (unsigned)(pointer.x - PAGE_MARGIN);
                     if (pointer.x >= (int)width - PAGE_MARGIN - 44) {
                         /* Test49: About menu removed; button is a no-op. */
@@ -2511,7 +2516,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                         toolbar = offset < 240 ? (enum command)(PREVIOUS + offset / 60) : ADDRESS;
                         action = toolbar;
                     }
-                } else if (pointer.x >= PAGE_MARGIN && pointer.y >= 66 && pointer.y < 97) {
+                } else if (chrome_visible && pointer.x >= PAGE_MARGIN && pointer.y >= 66 && pointer.y < 97) {
                     unsigned offset = (unsigned)(pointer.x - PAGE_MARGIN);
                     unsigned clicked = offset / 110;
                     if (clicked < TAB_LIMIT && tabs[clicked].open)
@@ -2590,9 +2595,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 action = RELOAD;
             else if (pressed & INPUT_GAMEPAD_START)
                 action = OPEN_LINKS;
-            else if (ui.address_visible && (pressed & INPUT_GAMEPAD_DPAD_LEFT) && toolbar != PREVIOUS)
+            else if (chrome_visible && ui.address_visible && (pressed & INPUT_GAMEPAD_DPAD_LEFT) && toolbar != PREVIOUS)
                 toolbar = toolbar == ADDRESS ? HOME : (enum command)(toolbar - 1);
-            else if (ui.address_visible && (pressed & INPUT_GAMEPAD_DPAD_RIGHT) && toolbar != ADDRESS)
+            else if (chrome_visible && ui.address_visible && (pressed & INPUT_GAMEPAD_DPAD_RIGHT) && toolbar != ADDRESS)
                 toolbar = toolbar == HOME ? ADDRESS : (enum command)(toolbar + 1);
             else if (pressed & (INPUT_GAMEPAD_LEFT_SHOULDER | INPUT_GAMEPAD_RIGHT_SHOULDER)) {
                 unsigned step = pressed & INPUT_GAMEPAD_LEFT_SHOULDER ? TAB_LIMIT - 1 : 1;
@@ -2961,6 +2966,14 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
         }
 #else
         bool page_first = false;
+#endif
+#ifdef XB360_LAYOUT
+        if (page_first && nav->layout) {
+            draw_pointer(&pointer, width, height);
+            xsdk_gpu_resolve(address, width, height, 0xFF101722);
+            xsdk_present_end();
+            continue;
+        }
 #endif
         if (screen == SCREEN_BROWSER)
             hud_text(PAGE_MARGIN, UI_Y(26), 2, 0xFFE9EEF5, "TrickWeb360");

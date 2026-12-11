@@ -899,43 +899,17 @@ struct engine {
             content_height = static_cast<int>(device_bottom < 1e7f ? device_bottom : 1e7f);
     }
 
-    /* Масштаб под экран: если содержимое шире вьюпорта (упор в min-width у десктопных
-     * сеток — как у MDN), страницу надо СЖАТЬ, а не обрезать: иначе текст и таблицы
-     * выползают за 1280 px и наезжают друг на друга. */
-    static float snap(float s)   /* scale = min(1.5, fit), шаг 0.25; 1.5 заполняет экран при вьюпорте canvas/1.5 */
-    {
-        if (s >= 1.5f) return 1.5f;
-        if (s >= 1.25f) return 1.25f;
-        if (s >= 1.0f) return 1.0f;
-        if (s >= 0.75f) return 0.75f;
-        if (s >= 0.5f) return 0.5f;
-        return 0.25f;
-    }
-
     float fit_scale() const
     {
-        float right = 0.0f;
+        float right = static_cast<float>(canvas_width);
         for (const paint_item &item : items) {
             if (item.fixed)
-                continue;                       /* fixed живёт во вьюпорте, не расширяет документ */
+                continue;
             const float edge = item.x + item.w;
             if (edge > right && edge < canvas_width * 8.0f)
                 right = edge;
         }
-        const double vp = canvas_width / 1.5f;
-        unsigned beyond = 0;
-        for (const paint_item &item : items)
-            if (!item.fixed && item.x + item.w > vp * 1.02)
-                ++beyond;
-        log("layout: fit probe right=%.0f vp=%.0f beyond=%u", right, vp, beyond);
-        if (right <= vp * 1.02)
-            return 1.5f * zoom;     /* влезает: заполняем всю ширину экрана (вьюпорт = canvas/1.5) */                        /* влезает при выбранном zoom — не трогаем */
-        /* Иначе — сжимаем ВСЮ страницу так, чтобы самое широе место ровно вошло в
-         * ширину экрана. right в CSS-пикселях, screen в пикселях поверхности, значит
-         * scale = screen / right. zoom остаётся только потолком (не увеличиваем). */
-        double scale = static_cast<double>(canvas_width) / (right > 1.0 ? right : 1.0) * zoom;
-        if (scale > 1.5 * zoom) scale = 1.5 * zoom;                       /* дальше нечитаемо: лучше край, чем каша */
-        return snap(static_cast<float>(scale));
+        return static_cast<float>(zoom) * canvas_width / right;
     }
 
     void apply_fit_scale()
@@ -1577,11 +1551,28 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
 
         hl_text_metrics metrics = {cb_measure, cb_line, cb_ascent, e};
         const clock::time_point layout_started = clock::now();
-        /* Движок думает в CSS-пикселях вьюпорта: surface / zoom. Список отрисовки
-         * потом умножается на zoom — так текст остаётся чётким, а не растянутым. */
-        const float LAYOUT_ZOOM = 1.5f;   /* ширина вьюпорта фиксирована (как в Test82): масштаб страницы НЕ меняет раскладку, только размер отрисованного */
-        const float vp_w = static_cast<float>(e->canvas_width) / LAYOUT_ZOOM;
-        const float vp_h = static_cast<float>(e->canvas_height) / LAYOUT_ZOOM;
+        const auto scheme_end = e->base.find("://");
+        if (scheme_end != std::string::npos) {
+            const auto host_start = scheme_end + 3;
+            const auto host_end = e->base.find_first_of("/?#", host_start);
+            const auto host = e->base.substr(host_start, host_end - host_start);
+            const std::string suffix = ".wikipedia.org";
+            if (host.size() > suffix.size() &&
+                host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                // Keep the infobox in normal flow until float exclusion works around tables.
+                hl_document_add_stylesheet(e->doc,
+                    ".mw-parser-output table.infobox{float:none!important;"
+                    "margin:1em auto!important;max-width:100%!important}"
+                    ".vector-sticky-header,.vector-column-start,.vector-column-end,"
+                    ".vector-sitenotice-container{display:none!important}"
+                    ".mw-page-container-inner,.mw-content-container,.mw-page-container .mw-body"
+                    "{display:block!important;max-width:none!important;min-width:0!important}"
+                    ".mw-body{margin:0 auto!important;padding:0 24px!important}");
+                log("layout: Wikipedia infobox in normal flow");
+            }
+        }
+        const float vp_w = static_cast<float>(e->canvas_width);
+        const float vp_h = static_cast<float>(e->canvas_height);
         hl_document_layout(e->doc, vp_w, vp_h, &metrics);
         hl_document_apply_overflow_clipping(e->doc);
         const unsigned layout_ms = ms_since(layout_started);
