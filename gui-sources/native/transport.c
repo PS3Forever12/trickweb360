@@ -522,9 +522,25 @@ static CURLcode append_script_headers(struct curl_slist **list, const char *inpu
     return CURLE_OK;
 }
 
+static int web_request_progress(void *opaque, curl_off_t total, curl_off_t now,
+                                curl_off_t upload_total, curl_off_t upload_now)
+{
+    (void)total; (void)now; (void)upload_total; (void)upload_now;
+    return atomic_load((const atomic_bool *)opaque) ? 1 : 0;
+}
+
 static CURLcode configure_web_request(CURL *curl, const struct web_request *request, curl_mime **mime)
 {
     CURLcode status = CURLE_OK;
+    if (request->cancel) {
+        status = curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, web_request_progress);
+        if (status == CURLE_OK)
+            status = curl_easy_setopt(curl, CURLOPT_XFERINFODATA, request->cancel);
+        if (status == CURLE_OK)
+            status = curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        if (status != CURLE_OK)
+            return status;
+    }
     if (request->script_origin)
         status = curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     if (status != CURLE_OK || request->method == WEB_REQUEST_GET)

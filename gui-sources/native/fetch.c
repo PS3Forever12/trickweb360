@@ -13,17 +13,20 @@ struct request {
     char *ca_file, *body, *headers;
     size_t body_size;
     bool post, done, abandoned, failed;
+    atomic_bool canceled;
     struct page page;
 };
 
 struct slot {
     struct request *job;
     JSValue callbacks[2];
+    uint32_t ticket;
 };
 
 struct script_fetch {
     JSContext *ctx;
     char *document, *ca_file;
+    uint32_t next_ticket;
     struct slot slots[FETCH_LIMIT];
 };
 
@@ -63,7 +66,7 @@ static void *network_loop(void *unused)
             struct web_request request = {
                 .method = job->post ? WEB_REQUEST_POST_URLENCODED : WEB_REQUEST_GET,
                 .script_origin = job->document, .body = job->body, .body_size = job->body_size,
-                .headers = job->headers
+                .headers = job->headers, .cancel = &job->canceled
             };
             job->failed = transport_web_request(job->url, job->ca_file, &request,
                                                 &job->page, error, sizeof(error)) != 0;
@@ -106,6 +109,7 @@ static void abandon(struct request *job)
         destroy_request(job);
     } else {
         job->abandoned = true;
+        atomic_store(&job->canceled, true);
     }
     pthread_mutex_unlock(&lock);
 }
@@ -124,6 +128,40 @@ void script_fetch_shutdown(void)
     pthread_mutex_unlock(&lock);
 }
 
+static JSValue cancel_request(JSContext *ctx, JSValueConst self, int argc,
+                              JSValueConst *argv, int magic, JSValue *data)
+{
+    (void)self; (void)argc; (void)argv;
+    struct script_fetch *state = JS_GetOpaque(data[0], (JSClassID)magic);
+    uint32_t ticket = 0;
+    if (!state || JS_ToUint32(ctx, &ticket, data[1]) < 0)
+        return JS_UNDEFINED;
+    for (unsigned i = 0; i < FETCH_LIMIT; ++i) {
+        struct slot *slot = &state->slots[i];
+        if (!slot->job || slot->ticket != ticket)
+            continue;
+        struct request *job = slot->job;
+        slot->job = NULL;
+        abandon(job);
+        JSValue error = JS_NewError(ctx);
+        if (!JS_IsException(error)) {
+            JS_SetPropertyStr(ctx, error, "name", JS_NewString(ctx, "AbortError"));
+            JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Request aborted"));
+        } else {
+            error = JS_GetException(ctx);
+        }
+        JSValue result = JS_Call(ctx, slot->callbacks[1], JS_UNDEFINED, 1, &error);
+        if (JS_IsException(result))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, result);
+        JS_FreeValue(ctx, error);
+        JS_FreeValue(ctx, slot->callbacks[0]);
+        JS_FreeValue(ctx, slot->callbacks[1]);
+        break;
+    }
+    return JS_UNDEFINED;
+}
+
 static JSValue start_request(JSContext *ctx, JSValueConst self, int argc,
                              JSValueConst *argv, int magic, JSValue *data)
 {
@@ -133,11 +171,12 @@ static JSValue start_request(JSContext *ctx, JSValueConst self, int argc,
         return JS_ThrowTypeError(ctx, "Invalid request");
     unsigned i = 0;
     for (; i < FETCH_LIMIT && state->slots[i].job; ++i) {}
-    if (i == FETCH_LIMIT)
+    if (i == FETCH_LIMIT || state->next_ticket == UINT32_MAX)
         return JS_ThrowRangeError(ctx, "Network request limit reached");
     struct request *job = calloc(1, sizeof(*job));
     if (!job)
         return JS_ThrowOutOfMemory(ctx);
+    atomic_init(&job->canceled, false);
     size_t input_size;
     const char *input = JS_ToCStringLen(ctx, &input_size, argv[0]);
     const char *method = JS_ToCString(ctx, argv[1]);
@@ -200,6 +239,17 @@ static JSValue start_request(JSContext *ctx, JSValueConst self, int argc,
     if (JS_IsException(promise)) {
         destroy_request(job);
         return promise;
+    }
+    slot->ticket = ++state->next_ticket;
+    JSValue closure[2] = {data[0], JS_NewUint32(ctx, slot->ticket)};
+    JSValue cancel = JS_NewCFunctionData(ctx, cancel_request, 0, magic, 2, closure);
+    JS_FreeValue(ctx, closure[1]);
+    if (JS_SetPropertyStr(ctx, promise, "cancel", cancel) < 0) {
+        JS_FreeValue(ctx, promise);
+        JS_FreeValue(ctx, slot->callbacks[0]);
+        JS_FreeValue(ctx, slot->callbacks[1]);
+        destroy_request(job);
+        return JS_EXCEPTION;
     }
     if (!enqueue(job)) {
         JS_FreeValue(ctx, promise);
