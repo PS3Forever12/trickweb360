@@ -38,6 +38,7 @@ struct web_form_field {
 struct web_request {
     enum web_request_method method;
     const char *script_origin;
+    const char *headers; /* LF-separated validated field lines */
     const char *body;
     size_t body_size;
     const struct web_form_field *fields;

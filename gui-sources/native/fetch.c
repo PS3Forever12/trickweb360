@@ -10,7 +10,7 @@ enum { FETCH_LIMIT = 32, POST_LIMIT = 256 * 1024 };
 struct request {
     struct request *next;
     char url[512], document[512];
-    char *ca_file, *body;
+    char *ca_file, *body, *headers;
     size_t body_size;
     bool post, done, abandoned, failed;
     struct page page;
@@ -38,6 +38,7 @@ static void destroy_request(struct request *job)
 {
     free_page(&job->page);
     free(job->body);
+    free(job->headers);
     free(job->ca_file);
     free(job);
 }
@@ -61,7 +62,8 @@ static void *network_loop(void *unused)
             char error[256];
             struct web_request request = {
                 .method = job->post ? WEB_REQUEST_POST_URLENCODED : WEB_REQUEST_GET,
-                .script_origin = job->document, .body = job->body, .body_size = job->body_size
+                .script_origin = job->document, .body = job->body, .body_size = job->body_size,
+                .headers = job->headers
             };
             job->failed = transport_web_request(job->url, job->ca_file, &request,
                                                 &job->page, error, sizeof(error)) != 0;
@@ -127,7 +129,7 @@ static JSValue start_request(JSContext *ctx, JSValueConst self, int argc,
 {
     (void)self;
     struct script_fetch *state = JS_GetOpaque(data[0], (JSClassID)magic);
-    if (!state || argc < 3)
+    if (!state || argc < 3 || !JS_IsString(argv[0]) || !JS_IsString(argv[1]))
         return JS_ThrowTypeError(ctx, "Invalid request");
     unsigned i = 0;
     for (; i < FETCH_LIMIT && state->slots[i].job; ++i) {}
@@ -136,7 +138,8 @@ static JSValue start_request(JSContext *ctx, JSValueConst self, int argc,
     struct request *job = calloc(1, sizeof(*job));
     if (!job)
         return JS_ThrowOutOfMemory(ctx);
-    const char *input = JS_ToCString(ctx, argv[0]);
+    size_t input_size;
+    const char *input = JS_ToCStringLen(ctx, &input_size, argv[0]);
     const char *method = JS_ToCString(ctx, argv[1]);
     if (!input || !method) {
         JS_FreeCString(ctx, input);
@@ -145,7 +148,7 @@ static JSValue start_request(JSContext *ctx, JSValueConst self, int argc,
         return JS_EXCEPTION;
     }
     job->post = strcmp(method, "POST") == 0;
-    bool valid = (job->post || !strcmp(method, "GET")) &&
+    bool valid = !memchr(input, 0, input_size) && (job->post || !strcmp(method, "GET")) &&
                  !resolve_page_link(state->document, input, job->url, sizeof(job->url));
     JS_FreeCString(ctx, input);
     JS_FreeCString(ctx, method);
@@ -171,6 +174,21 @@ static JSValue start_request(JSContext *ctx, JSValueConst self, int argc,
     if (!valid) {
         destroy_request(job);
         return JS_ThrowTypeError(ctx, "Unsupported URL, method or body");
+    }
+    if (argc > 3 && JS_IsString(argv[3])) {
+        size_t size;
+        const char *headers = JS_ToCStringLen(ctx, &size, argv[3]);
+        if (!headers) {
+            destroy_request(job);
+            return JS_EXCEPTION;
+        }
+        if (size <= 4096 && !memchr(headers, 0, size))
+            job->headers = strdup(headers);
+        JS_FreeCString(ctx, headers);
+        if (!job->headers) {
+            destroy_request(job);
+            return JS_ThrowTypeError(ctx, "Invalid request headers");
+        }
     }
     strcpy(job->document, state->document);
     if (state->ca_file && !(job->ca_file = strdup(state->ca_file))) {

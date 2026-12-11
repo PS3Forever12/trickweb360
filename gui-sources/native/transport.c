@@ -473,6 +473,55 @@ fail:
 
 static bool same_origin(const char *document, const char *resource);
 
+static bool script_header_allowed(const char *name, size_t length)
+{
+    static const char *const forbidden[] = {
+        "accept-charset", "accept-encoding", "access-control-request-headers",
+        "access-control-request-method", "connection", "content-length", "cookie",
+        "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin",
+        "referer", "te", "trailer", "transfer-encoding", "upgrade", "via"
+    };
+    if (!length || (length >= 4 && !strncasecmp(name, "sec-", 4)) ||
+        (length >= 6 && !strncasecmp(name, "proxy-", 6)))
+        return false;
+    for (size_t i = 0; i < length; ++i) {
+        const unsigned char c = (unsigned char)name[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || strchr("!#$%&'*+-.^_`|~", c)))
+            return false;
+    }
+    for (size_t i = 0; i < sizeof(forbidden) / sizeof(*forbidden); ++i)
+        if (length == strlen(forbidden[i]) && !strncasecmp(name, forbidden[i], length))
+            return false;
+    return true;
+}
+
+static CURLcode append_script_headers(struct curl_slist **list, const char *input)
+{
+    if (!input)
+        return CURLE_OK;
+    if (strnlen(input, 4097) > 4096)
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    while (*input) {
+        const size_t size = strcspn(input, "\n");
+        const char *colon = memchr(input, ':', size);
+        if (!colon || !script_header_allowed(input, (size_t)(colon - input)) || size > 1024)
+            return CURLE_BAD_FUNCTION_ARGUMENT;
+        for (const char *p = colon + 1; p < input + size; ++p)
+            if (((unsigned char)*p < 32 && *p != '\t') || (unsigned char)*p == 127)
+                return CURLE_BAD_FUNCTION_ARGUMENT;
+        char line[1025];
+        memcpy(line, input, size);
+        line[size] = 0;
+        struct curl_slist *added = curl_slist_append(*list, line);
+        if (!added)
+            return CURLE_OUT_OF_MEMORY;
+        *list = added;
+        input += size + (input[size] == '\n');
+    }
+    return CURLE_OK;
+}
+
 static CURLcode configure_web_request(CURL *curl, const struct web_request *request, curl_mime **mime)
 {
     CURLcode status = CURLE_OK;
@@ -529,6 +578,11 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
     status = configure_easy(curl, url, ca_file, kind, page, &response, details, &headers);
     if (status == CURLE_OK && request)
         status = configure_web_request(curl, request, &mime);
+    if (status == CURLE_OK && request && request->headers) {
+        status = append_script_headers(&headers, request->headers);
+        if (status == CURLE_OK)
+            status = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    }
     if (status == CURLE_OK && referer && referer[0])
         status = curl_easy_setopt(curl, CURLOPT_REFERER, referer);
     if (status != CURLE_OK)
