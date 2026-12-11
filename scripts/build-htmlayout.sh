@@ -16,6 +16,12 @@ jobs=${JOBS:-$(nproc)}
 
 [ -f "$src/CMakeLists.txt" ] || { echo "нет $src — запусти scripts/fetch-deps.sh"; exit 1; }
 
+patch="$root/scripts/patches/htmlayout-viewport-hit-test.patch"
+if ! git -C "$src" apply --reverse --check "$patch"; then
+  git -C "$src" apply --check "$patch"
+  git -C "$src" apply "$patch"
+fi
+
 cmake -S "$src" -B "$out/work" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$DEPS/xsdk/cmake/xsdk.cmake" \
   -DXSDK_TOOLCHAIN="$XSDK_TOOLCHAIN" \

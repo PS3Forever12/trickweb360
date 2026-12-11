@@ -1940,7 +1940,7 @@ extern "C" bool browser_layout_hit_search_field(struct browser_layout *layout, u
         return false;
     try {
         const float scale = e->display_scale > 0.01f ? e->display_scale : 1.0f;
-        hl_node *hit = hl_document_hit_test(e->doc, x / scale, (y + e->scroll) / scale);
+        hl_node *hit = hl_document_hit_test_viewport(e->doc, x / scale, y / scale, 0.0f, e->scroll / scale);
         auto *ref = hit ? static_cast<node_ref *>(hl_node_get_userdata(hit)) : nullptr;
         if (!ref || ref->tag != "input" || e->attribute(ref->dom, "name") != name)
             return false;
@@ -1991,8 +1991,7 @@ extern "C" bool browser_layout_click_target(struct browser_layout *layout, unsig
         /* Экранные пиксели страницы → CSS-координаты движка: делим на фактический
          * масштаб (он мог сжаться из-за fit-to-width), скролл в пикселях поверхности. */
         const float s = e->display_scale > 0.01f ? e->display_scale : 1.0f;
-        hl_node *hit = hl_document_hit_test(e->doc, static_cast<float>(x) / s,
-                                            (static_cast<float>(y) + e->scroll) / s);
+        hl_node *hit = hl_document_hit_test_viewport(e->doc, x / s, y / s, 0.0f, e->scroll / s);
         if (hit && hl_node_is_text(hit))
             hit = hl_node_parent(hit);
         for (hl_node *n = hit; n; n = hl_node_parent(n)) {
