@@ -729,6 +729,19 @@ bool live_markup_set_form_value(struct live_markup *page, const char *node_id, c
     return form_control_set_value(live_control(page, node_id), value);
 }
 
+bool live_markup_submit(struct live_markup *page, const char *node_id, const char *document_url,
+                        const char *base_href, struct form_submission *out, bool *changed)
+{
+    lxb_dom_node_t *submitter = live_control(page, node_id);
+    lxb_dom_node_t *form = form_submitter_owner(submitter);
+    *changed = false;
+    if (!form)
+        return false;
+    bool canceled;
+    *changed = browser_script_submit(page->scripts, form, submitter, &canceled);
+    return !canceled && form_submission_prepare(form, submitter, document_url, base_href, out);
+}
+
 bool live_markup_form_changed(struct live_markup *page, const char *node_id)
 {
     return page && browser_script_form_changed(page->scripts, node_id);

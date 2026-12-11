@@ -151,6 +151,7 @@ struct navigation {
     bool live_form_change;
 #ifdef XB360_LAYOUT_HTMLAYOUT
     struct form_submission pending_form;
+    char live_submitter[16];
 #endif
 #endif
 #ifdef XB360_VIDEO
@@ -687,6 +688,21 @@ static void *navigate(void *context)
     struct navigation *nav = context;
     nav->requested = false;
 #ifdef XB360_LAYOUT_HTMLAYOUT
+    if (nav->live_submitter[0]) {
+        bool changed;
+        const bool prepared = live_markup_submit(nav->live, nav->live_submitter, nav->effective_url,
+                                                 nav->links.base_href, &nav->pending_form, &changed);
+        nav->live_submitter[0] = 0;
+        const char prefix[] = "site:js:";
+        if (!prepared || strlen(nav->pending_form.url) + sizeof(prefix) > sizeof(nav->url)) {
+            if (changed)
+                snapshot_layout(nav, nav->effective_url, true);
+            xsdk_log_write("input: live form did not navigate");
+            goto done;
+        }
+        snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, nav->pending_form.url);
+        xsdk_log_write("input: submitting live form method=%s", nav->pending_form.post ? "POST" : "GET");
+    }
     const bool native_form = nav->pending_form.fields != NULL;
     const bool native_post = nav->pending_form.post;
 #else
@@ -2605,7 +2621,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
 #ifdef XB360_LAYOUT_HTMLAYOUT
                             lxb_dom_node_t *control = browser_layout_form_node(nav->layout, x, y);
                             enum form_control_kind kind = form_control_kind(control);
-                            if (kind == FORM_CONTROL_SUBMIT) {
+                            const char *control_id = form_control_node_id(control);
+                            if (kind == FORM_CONTROL_SUBMIT && nav->live && control_id) {
+                                snprintf(nav->live_submitter, sizeof(nav->live_submitter), "%s", control_id);
+                                submit = true;
+                            } else if (kind == FORM_CONTROL_SUBMIT) {
                                 struct form_submission form;
                                 const char *prefix = nav->live ? "site:js:" : "site:";
                                 if (form_submission_from_button(control, nav->effective_url,
@@ -2909,6 +2929,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 screen_submit = false;
 #ifdef XB360_LAYOUT_HTMLAYOUT
                 form_submission_free(&nav->pending_form);
+                nav->live_submitter[0] = 0;
 #endif
                 /* Test71: возврат на тот экран, откуда пользователь и нажал A —
                  * иначе он оказывается на экране браузера, где второе нажатие A
@@ -2949,6 +2970,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 media_image_pending = false;
 #ifdef XB360_LAYOUT_HTMLAYOUT
                 form_submission_free(&nav->pending_form);
+                nav->live_submitter[0] = 0;
 #endif
 #ifdef XB360_LAYOUT
                 nav->live_event[0] = 0;

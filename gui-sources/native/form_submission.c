@@ -235,16 +235,21 @@ bool form_control_set_value(lxb_dom_node_t *node, const char *value)
         (const lxb_char_t *)"value", 5, (const lxb_char_t *)value, strlen(value)) != NULL;
 }
 
-bool form_submission_from_button(lxb_dom_node_t *submitter, const char *document_url,
-                                 const char *base_href, struct form_submission *out)
+lxb_dom_node_t *form_submitter_owner(lxb_dom_node_t *submitter)
 {
-    *out = (struct form_submission){0};
     if (form_control_kind(submitter) != FORM_CONTROL_SUBMIT)
-        return false;
+        return NULL;
     lxb_dom_node_t *root = submitter;
     while (root->parent)
         root = root->parent;
-    return form_submission_prepare(form_owner(submitter, root), submitter, document_url, base_href, out);
+    return form_owner(submitter, root);
+}
+
+bool form_submission_from_button(lxb_dom_node_t *submitter, const char *document_url,
+                                 const char *base_href, struct form_submission *out)
+{
+    return form_submission_prepare(form_submitter_owner(submitter), submitter,
+                                   document_url, base_href, out);
 }
 
 static bool add_field(struct form_submission *out, const char *name, const char *value, size_t *left)
