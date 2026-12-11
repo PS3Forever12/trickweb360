@@ -39,6 +39,7 @@ extern "C" {
 #include <lexbor/dom/interfaces/character_data.h>
 #include <lexbor/dom/interfaces/element.h>
 #include <lexbor/html/html.h>
+#include <lexbor/html/serialize.h>
 #include <lexbor/html/interfaces/style_element.h>
 }
 
@@ -825,12 +826,39 @@ struct engine {
                     hl_node_set_intrinsic_size(n, aw, ah);
                 }
             }
-            /* SVG-картинки: <svg width height> — задаём размер, рисуем как фон */
             if (tag == "svg") {
-                float aw = parse_px(attribute(child, "width").c_str(), 0.0f);
-                float ah = parse_px(attribute(child, "height").c_str(), 0.0f);
-                if (aw > 0 && ah > 0)
-                    hl_node_set_intrinsic_size(n, aw, ah);
+                ++nodes;
+                if (!fetch_image || pictures.size() >= static_cast<size_t>(picture_limit))
+                    continue;
+                constexpr size_t svg_limit = 128 * 1024;
+                std::string svg;
+                const auto append_svg = [](const lxb_char_t *data, size_t length, void *ctx) -> lxb_status_t {
+                    auto &output = *static_cast<std::string *>(ctx);
+                    if (length > svg_limit - output.size())
+                        return LXB_STATUS_ERROR;
+                    try {
+                        output.append(reinterpret_cast<const char *>(data), length);
+                    } catch (...) {
+                        return LXB_STATUS_ERROR;
+                    }
+                    return LXB_STATUS_OK;
+                };
+                ++images_requested;
+                picture slot;
+                if (lxb_html_serialize_tree_cb(child, append_svg, &svg) == LXB_STATUS_OK &&
+                    browser_image_decode_page(svg.data(), svg.size(), &slot.image) == IMAGE_READY) {
+                    const float aw = parse_px(attribute(child, "width").c_str(), 0.0f);
+                    const float ah = parse_px(attribute(child, "height").c_str(), 0.0f);
+                    hl_node_set_intrinsic_size(n, aw > 0 ? aw : static_cast<float>(slot.image.source_width),
+                                               ah > 0 ? ah : static_cast<float>(slot.image.source_height));
+                    picture_index[n] = static_cast<int>(pictures.size());
+                    pictures.push_back(std::move(slot));
+                    ++images_decoded;
+                } else {
+                    browser_image_release(&slot.image);
+                    ++images_failed;
+                }
+                continue;
             }
 
             /* узел уже пристёгнут выше (сразу после создания) */
