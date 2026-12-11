@@ -617,6 +617,112 @@ static CURLcode configure_web_request(CURL *curl, const struct web_request *requ
     return curl_easy_setopt(curl, CURLOPT_MIMEPOST, *mime);
 }
 
+static bool cors_list_contains(CURL *curl, const char *header_name, const char *name,
+                               size_t size, bool wildcard)
+{
+    struct curl_header *header = NULL;
+    for (size_t index = 0;
+         curl_easy_header(curl, header_name, index, CURLH_HEADER, -1, &header) == CURLHE_OK; ++index) {
+        const char *token = header->value;
+        while (*token) {
+            token += strspn(token, " \t,");
+            const size_t span = strcspn(token, ",");
+            size_t len = span;
+            while (len && (token[len - 1] == ' ' || token[len - 1] == '\t'))
+                --len;
+            if ((len == size && !strncasecmp(token, name, size)) ||
+                (wildcard && len == 1 && *token == '*'))
+                return true;
+            token += span;
+        }
+    }
+    return false;
+}
+
+static bool cors_response_allowed(CURL *curl, const char *origin, bool include)
+{
+    return (cors_header_equals(curl, "Access-Control-Allow-Origin", origin) ||
+            (!include && cors_header_equals(curl, "Access-Control-Allow-Origin", "*"))) &&
+           (!include || cors_header_equals(curl, "Access-Control-Allow-Credentials", "true"));
+}
+
+static CURLcode cors_preflight(const char *url, const char *ca_file, const char *origin,
+                               const struct web_request *request, long timeout_ms)
+{
+    CURL *curl = curl_easy_init();
+    if (!curl)
+        return CURLE_FAILED_INIT;
+    char names[4128] = "Access-Control-Request-Headers: ";
+    size_t used = strlen(names);
+    const char *method = request->method == WEB_REQUEST_GET ? "GET" : "POST";
+    for (const char *line = request->headers; line && *line;) {
+        const size_t len = strcspn(line, "\n");
+        const char *colon = memchr(line, ':', len);
+        const size_t length = colon ? (size_t)(colon - line) : 0;
+        if (!length || used + length + 2 >= sizeof(names)) {
+            curl_easy_cleanup(curl);
+            return CURLE_BAD_FUNCTION_ARGUMENT;
+        }
+        if (names[used - 1] != ' ')
+            names[used++] = ',';
+        for (size_t i = 0; i < length; ++i)
+            names[used++] = (char)tolower((unsigned char)line[i]);
+        line += len + (line[len] == '\n');
+    }
+    names[used] = 0;
+
+    struct page page = {0};
+    struct response_body response = {.page = &page, .limit = 8192};
+    struct curl_slist *headers = NULL;
+    char details[CURL_ERROR_SIZE] = {0}, origin_line[522], method_line[64];
+    snprintf(origin_line, sizeof(origin_line), "Origin: %s", origin);
+    snprintf(method_line, sizeof(method_line), "Access-Control-Request-Method: %s", method);
+    CURLcode status = configure_easy(curl, url, ca_file, REQUEST_PAGE, &page, &response, details, &headers);
+    const char *const fields[] = {origin_line, method_line, names};
+    for (unsigned i = 0; i < 3 && status == CURLE_OK; ++i) {
+        struct curl_slist *added = curl_slist_append(headers, fields[i]);
+        if (added)
+            headers = added;
+        else
+            status = CURLE_OUT_OF_MEMORY;
+    }
+#define PREFLIGHT_OPTION(key, value) do { \
+    if (status == CURLE_OK) status = curl_easy_setopt(curl, key, value); \
+} while (0)
+    PREFLIGHT_OPTION(CURLOPT_HTTPHEADER, headers);
+    PREFLIGHT_OPTION(CURLOPT_CUSTOMREQUEST, "OPTIONS");
+    PREFLIGHT_OPTION(CURLOPT_FOLLOWLOCATION, 0L);
+    PREFLIGHT_OPTION(CURLOPT_SHARE, NULL);
+    PREFLIGHT_OPTION(CURLOPT_TIMEOUT_MS, timeout_ms);
+    if (request->cancel) {
+        PREFLIGHT_OPTION(CURLOPT_XFERINFOFUNCTION, web_request_progress);
+        PREFLIGHT_OPTION(CURLOPT_XFERINFODATA, request->cancel);
+        PREFLIGHT_OPTION(CURLOPT_NOPROGRESS, 0L);
+    }
+#undef PREFLIGHT_OPTION
+    if (status == CURLE_OK)
+        status = curl_easy_perform(curl);
+    if (status == CURLE_OK)
+        status = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &page.status);
+    const bool include = request->credentials == WEB_CREDENTIALS_INCLUDE;
+    if (status == CURLE_OK && (page.status < 200 || page.status >= 300 ||
+        !cors_response_allowed(curl, origin, include) ||
+        !cors_list_contains(curl, "Access-Control-Allow-Methods", method, strlen(method), !include)))
+        status = CURLE_REMOTE_ACCESS_DENIED;
+    for (const char *line = request->headers; status == CURLE_OK && line && *line;) {
+        const size_t len = strcspn(line, "\n");
+        const size_t name_len = (size_t)((const char *)memchr(line, ':', len) - line);
+        const bool authorization = name_len == 13 && !strncasecmp(line, "authorization", 13);
+        if (!cors_list_contains(curl, "Access-Control-Allow-Headers", line, name_len, !include && !authorization))
+            status = CURLE_REMOTE_ACCESS_DENIED;
+        line += len + (line[len] == '\n');
+    }
+    curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
+    free_page(&page);
+    return status;
+}
+
 static CURLcode fetch_request(const char *url, const char *ca_file, const char *referer,
                               enum request_kind kind, const struct web_request *request,
                               struct page *page, char *error, size_t error_size, atomic_size_t *downloaded,
@@ -674,6 +780,20 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
         status = curl_easy_setopt(curl, CURLOPT_REFERER, referer);
     if (status != CURLE_OK)
         goto finish;
+    if (cross_origin && request->headers && request->headers[0]) {
+        const unsigned long long started = gate_now_ms();
+        status = cors_preflight(url, ca_file, origin, request, remaining_ms);
+        if (status != CURLE_OK) {
+            response.failure = "CORS preflight failed";
+            goto finish;
+        }
+        const unsigned long long elapsed = gate_now_ms() - started;
+        if (elapsed >= (unsigned long long)remaining_ms) {
+            status = CURLE_OPERATION_TIMEDOUT;
+            goto finish;
+        }
+        remaining_ms -= (long)elapsed;
+    }
     if (remaining_ms > 0) {
         status = curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms);
         if (status != CURLE_OK)
@@ -682,9 +802,7 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
     status = curl_easy_perform(curl);
     if (status == CURLE_OK && cross_origin) {
         const bool include = request->credentials == WEB_CREDENTIALS_INCLUDE;
-        if (!(cors_header_equals(curl, "Access-Control-Allow-Origin", origin) ||
-              (!include && cors_header_equals(curl, "Access-Control-Allow-Origin", "*"))) ||
-            (include && !cors_header_equals(curl, "Access-Control-Allow-Credentials", "true"))) {
+        if (!cors_response_allowed(curl, origin, include)) {
             status = CURLE_REMOTE_ACCESS_DENIED;
             response.failure = "CORS denied the response";
         }
@@ -802,8 +920,7 @@ int transport_web_request(const char *url, const char *ca_file,
         if (!serialize_origin(request->script_origin, origin, sizeof(origin)) ||
             (!strncmp(origin, "https://", 8) && strncasecmp(url, "https://", 8)) ||
             (!same_origin(request->script_origin, url) &&
-             ((request->headers && request->headers[0]) ||
-              request->method == WEB_REQUEST_POST_MULTIPART))) {
+             request->method == WEB_REQUEST_POST_MULTIPART)) {
             snprintf(error, error_size, "Unsupported cross-origin request");
             return 1;
         }

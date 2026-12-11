@@ -19,6 +19,7 @@
 #include "image_decode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdarg>
@@ -380,6 +381,43 @@ struct picture {
 
 namespace {
 
+#ifdef XB360_LAYOUT_HTMLAYOUT
+class composite_reservation {
+    static constexpr size_t budget = 16 * 1024 * 1024;
+    static std::atomic<size_t> in_use;
+    size_t reserved = 0;
+public:
+    composite_reservation() = default;
+    composite_reservation(const composite_reservation &) = delete;
+    composite_reservation &operator=(const composite_reservation &) = delete;
+    ~composite_reservation() { release(); }
+
+    bool reserve(size_t bytes)
+    {
+        if (reserved || bytes > budget)
+            return false;
+        size_t used = in_use.load(std::memory_order_relaxed);
+        while (used <= budget - bytes) {
+            if (in_use.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
+                reserved = bytes;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void release()
+    {
+        if (reserved) {
+            in_use.fetch_sub(reserved, std::memory_order_relaxed);
+            reserved = 0;
+        }
+    }
+};
+
+std::atomic<size_t> composite_reservation::in_use{0};
+#endif
+
 struct engine {
     int canvas_width, canvas_height;
     std::string base;
@@ -411,6 +449,7 @@ struct engine {
     int content_height = 0;
     uint32_t *canvas = nullptr;
 #ifdef XB360_LAYOUT_HTMLAYOUT
+    composite_reservation layer_memory;
     std::vector<uint32_t> composite_base, composite_overlay;
     browser_image base_image{}, overlay_image{};
     size_t overlay_begin = 0;
@@ -1667,12 +1706,15 @@ struct engine {
         constexpr size_t layer_budget = 8 * 1024 * 1024;
         if (overlay_begin == items.size() || pixels > layer_budget / (2 * sizeof(uint32_t)))
             return;
+        if (!layer_memory.reserve(pixels * 2 * sizeof(uint32_t)))
+            return;
         try {
             composite_base.resize(pixels);
             composite_overlay.resize(pixels);
         } catch (...) {
             std::vector<uint32_t>().swap(composite_base);
             std::vector<uint32_t>().swap(composite_overlay);
+            layer_memory.release();
             return;
         }
         base_image.pixels = composite_base.data();
