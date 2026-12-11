@@ -64,6 +64,9 @@ int browser_form_url(const char *document, const char *base, const struct browse
 char *fetch_layout_resource(const char *document, const char *href, const char *ca_file,
                             size_t *size, bool image, long timeout_ms);
 char *fetch_stylesheet(const char *document, const char *href, const char *ca_file, size_t *size);
+bool transport_same_origin(const char *document, const char *resource);
+char *fetch_script_timed(const char *document, const char *href, const char *ca_file,
+                         size_t *size, long timeout_ms);
 char *fetch_script(const char *document, const char *href, const char *ca_file, size_t *size);
 char *fetch_layout_image(const char *document, const char *href, const char *ca_file, size_t *size);
 void transport_prefetch(const char *document, const char *ca_file, const char *const *urls, unsigned count);

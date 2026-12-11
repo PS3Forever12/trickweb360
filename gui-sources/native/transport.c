@@ -1287,6 +1287,17 @@ char *fetch_stylesheet(const char *document, const char *href, const char *ca_fi
     return fetch_resource(document, href, ca_file, size, RESOURCE_STYLE, 0);
 }
 
+bool transport_same_origin(const char *document, const char *resource)
+{
+    return same_origin(document, resource);
+}
+
+char *fetch_script_timed(const char *document, const char *href, const char *ca_file,
+                         size_t *size, long timeout_ms)
+{
+    return fetch_resource(document, href, ca_file, size, RESOURCE_SCRIPT, timeout_ms);
+}
+
 char *fetch_script(const char *document, const char *href, const char *ca_file, size_t *size)
 {
     return fetch_resource(document, href, ca_file, size, RESOURCE_SCRIPT, 0);

@@ -726,7 +726,7 @@ bool live_markup_activate_form_control(struct live_markup *page, const char *nod
 
 bool live_markup_set_form_value(struct live_markup *page, const char *node_id, const char *value)
 {
-    return form_control_set_value(live_control(page, node_id), value);
+    return page && browser_script_set_form_value(page->scripts, live_control(page, node_id), value);
 }
 
 bool live_markup_submit(struct live_markup *page, const char *node_id, const char *document_url,
@@ -739,7 +739,10 @@ bool live_markup_submit(struct live_markup *page, const char *node_id, const cha
     if (!form)
         return false;
     bool canceled;
-    *changed = browser_script_submit(page->scripts, form, submitter, &canceled, missing_required);
+    *changed = browser_script_click(page->scripts, node_id, &canceled);
+    if (canceled)
+        return false;
+    *changed |= browser_script_submit(page->scripts, form, submitter, &canceled, missing_required);
     return !*missing_required && !canceled &&
            form_submission_prepare(form, submitter, document_url, base_href, out);
 }
@@ -754,9 +757,10 @@ bool live_markup_form_changed(struct live_markup *page, const char *node_id)
     return page && browser_script_form_changed(page->scripts, node_id);
 }
 
-bool live_markup_click(struct live_markup *page, const char *node_id)
+bool live_markup_click(struct live_markup *page, const char *node_id, bool *canceled)
 {
-    return page && browser_script_click(page->scripts, node_id);
+    *canceled = false;
+    return page && browser_script_click(page->scripts, node_id, canceled);
 }
 
 void live_markup_close(struct live_markup *page)

@@ -1,4 +1,5 @@
 #include "page_script.h"
+#include "page_dom_bootstrap.h"
 #include "form_submission.h"
 #include "fetch.h"
 #include "fetch_bootstrap.h"
@@ -17,6 +18,7 @@
 #include <lexbor/selectors/selectors.h>
 #include <lexbor/dom/interfaces/character_data.h>
 #include <lexbor/dom/interfaces/element.h>
+#include <lexbor/html/serialize.h>
 
 enum {
     HEAP_LIMIT = 2 * 1024 * 1024, SOURCE_LIMIT = 64 * 1024, SCRIPT_LIMIT = 16,
@@ -24,15 +26,22 @@ enum {
 };
 
 enum { TIMER_CAPACITY = 24, TIMER_BATCH = 4 };
+enum { DOM_HANDLES = 512, DOM_BYTES = 256 * 1024, MODULE_LIMIT = 12, MODULE_BYTES = 256 * 1024 };
 
 struct script_timer {
     JSValue callback;
     uint64_t due;
     uint32_t id, interval;
+    bool animation;
 };
 
 struct script_run {
     lxb_dom_document_t *document;
+    lxb_dom_node_t *handles[DOM_HANDLES];
+    size_t handle_count, dom_bytes, module_bytes;
+    unsigned node_serial, module_count;
+    char address[BROWSER_URL_BYTES];
+    uint64_t started, module_wait_ms;
     size_t allocated;
     uint64_t deadline;
     unsigned dom_calls;
@@ -153,6 +162,8 @@ static lxb_dom_element_t *lookup(struct script_run *run, const char *name, size_
     return match;
 }
 
+#include "page_dom.inc"
+
 static bool validate(struct script_run *run, lxb_dom_node_t *target, bool report);
 
 enum dom_operation { DOM_EXISTS, DOM_TEXT, DOM_SET_TEXT, DOM_HIDDEN, DOM_SET_HIDDEN,
@@ -172,11 +183,17 @@ static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     const char *name = JS_ToCStringLen(ctx, &size, argv[0]);
     if (!name)
         return JS_EXCEPTION;
-    lxb_dom_element_t *element = lookup(run, name, size, JS_ToBool(ctx, argv[1]));
+    const bool handle = size && name[0] == '@' && !JS_ToBool(ctx, argv[1]);
+    lxb_dom_node_t *node = handle ? dom_handle(run, name) : NULL;
+    lxb_dom_element_t *element = handle ?
+        (node && node->type == LXB_DOM_NODE_TYPE_ELEMENT ? lxb_dom_interface_element(node) : NULL) :
+        lookup(run, name, size, JS_ToBool(ctx, argv[1]));
+    if (element)
+        node = lxb_dom_interface_node(element);
     JS_FreeCString(ctx, name);
     if (operation == DOM_EXISTS)
-        return JS_NewBool(ctx, element != NULL);
-    if (!element)
+        return JS_NewBool(ctx, node != NULL);
+    if (!node || (!element && operation != DOM_TEXT && operation != DOM_SET_TEXT))
         return JS_UNDEFINED;
     if (operation >= DOM_GET_ATTRIBUTE && operation <= DOM_REMOVE_ATTRIBUTE && argc >= 3) {
         size_t attr_size = 0, value_size = 0;
@@ -226,7 +243,6 @@ static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         JS_FreeCString(ctx, attr);
         return result;
     }
-    lxb_dom_node_t *node = lxb_dom_interface_node(element);
     if (operation == DOM_NODE_ID) {
         size_t length = 0;
         const lxb_char_t *id = lxb_dom_element_get_attribute(element, (const lxb_char_t *)"data-xbw-node", 13, &length);
@@ -245,7 +261,7 @@ static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         bool written = false;
         if (length <= 4096) {
             const lxb_char_t *bytes = (const lxb_char_t *)value;
-            written = textarea ? lxb_dom_node_text_content_set(node, bytes, length) == LXB_STATUS_OK :
+            written = textarea ? dom_set_text(run, node, bytes, length) :
                 lxb_dom_element_set_attribute(element, (const lxb_char_t *)"value", 5, bytes, length) != NULL;
         }
         JS_FreeCString(ctx, value);
@@ -308,9 +324,15 @@ static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         JS_FreeCString(ctx, text);
         return JS_EXCEPTION;
     }
-    element = lookup(run, name, name_size, JS_ToBool(ctx, argv[1]));
+    if (handle) {
+        node = name[0] == '@' ? dom_handle(run, name) : NULL;
+        element = node && node->type == LXB_DOM_NODE_TYPE_ELEMENT ? lxb_dom_interface_element(node) : NULL;
+    } else {
+        element = lookup(run, name, name_size, JS_ToBool(ctx, argv[1]));
+        node = element ? lxb_dom_interface_node(element) : NULL;
+    }
     JS_FreeCString(ctx, name);
-    bool okay = element && size <= 4096;
+    bool okay = node && size <= 4096;
     if (okay && operation == DOM_SET_CLASS)
         okay = lxb_dom_element_set_attribute(element, classname, sizeof(classname) - 1,
                                              (const lxb_char_t *)text, size) != NULL;
@@ -318,8 +340,7 @@ static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         okay = lxb_dom_element_set_attribute(element, style, sizeof(style) - 1,
                                              (const lxb_char_t *)text, size) != NULL;
     else if (okay)
-        okay = lxb_dom_node_text_content_set(lxb_dom_interface_node(element),
-                                             (const lxb_char_t *)text, size) == LXB_STATUS_OK;
+        okay = dom_set_text(run, node, (const lxb_char_t *)text, size);
     JS_FreeCString(ctx, text);
     if (okay)
         run->changed = true;
@@ -354,7 +375,8 @@ static JSValue schedule_timer(JSContext *ctx, JSValueConst self, int argc,
     if (!argc || !JS_IsFunction(ctx, argv[0]))
         return JS_ThrowTypeError(ctx, "Timer requires a function");
     double delay = 0;
-    if (argc > 1 && JS_ToFloat64(ctx, &delay, argv[1]) < 0)
+    const bool animation = repeating == 2;
+    if (!animation && argc > 1 && JS_ToFloat64(ctx, &delay, argv[1]) < 0)
         return JS_EXCEPTION;
     uint32_t ms = delay >= 2147483647.0 ? 2147483647u :
                   delay >= 4 ? (uint32_t)delay : 4;
@@ -366,8 +388,10 @@ static JSValue schedule_timer(JSContext *ctx, JSValueConst self, int argc,
         if (run->next_timer == UINT32_MAX)
             break;
         timer->id = ++run->next_timer;
-        timer->due = now_ms() + ms;
-        timer->interval = repeating ? ms : 0;
+        const uint64_t now = now_ms();
+        timer->due = animation ? run->started + ((now - run->started) / 16 + 1) * 16 : now + ms;
+        timer->interval = repeating == 1 ? ms : 0;
+        timer->animation = animation;
         timer->callback = JS_DupValue(ctx, argv[0]);
         return JS_NewUint32(ctx, timer->id);
     }
@@ -399,10 +423,65 @@ static void clear_all_timers(struct script_run *run)
             JS_FreeValue(run->context, run->timers[i].callback);
 }
 
+static char *normalize_module(JSContext *ctx, const char *base, const char *name, void *opaque)
+{
+    const struct script_run *run = opaque;
+    char url[BROWSER_URL_BYTES];
+    const char *parent = !strncmp(base, "http://", 7) || !strncmp(base, "https://", 8) ? base : run->address;
+    if (!run->address[0] || (!strstr(name, "://") && name[0] != '/' &&
+                             strncmp(name, "./", 2) && strncmp(name, "../", 3)) ||
+        resolve_page_link(parent, name, url, sizeof(url)) || !transport_same_origin(run->address, url)) {
+        JS_ThrowTypeError(ctx, "Unsupported or cross-origin module specifier");
+        return NULL;
+    }
+    return js_strdup(ctx, url);
+}
+
+static JSModuleDef *load_module(JSContext *ctx, const char *name, void *opaque)
+{
+    struct script_run *run = opaque;
+    enum { MODULE_WAIT_MS = 4000, MODULE_TRANSFER_MS = 1200 };
+    if (run->module_count >= MODULE_LIMIT || run->module_bytes >= MODULE_BYTES ||
+        run->module_wait_ms >= MODULE_WAIT_MS || interrupt(ctx, run)) {
+        JS_ThrowRangeError(ctx, "Module budget exceeded");
+        return NULL;
+    }
+    ++run->module_count;
+    const uint64_t start = now_ms();
+    const uint64_t remaining = MODULE_WAIT_MS - run->module_wait_ms;
+    size_t size = 0;
+    char *source = fetch_script_timed(run->address, name, browser_ca_file(), &size,
+                                    (long)(remaining < MODULE_TRANSFER_MS ? remaining : MODULE_TRANSFER_MS));
+    const uint64_t elapsed = now_ms() - start;
+    run->module_wait_ms += elapsed;
+    run->deadline += elapsed;
+    if (!source || size > MODULE_BYTES - run->module_bytes) {
+        free(source);
+        JS_ThrowTypeError(ctx, "Module fetch failed or exceeded its source budget");
+        return NULL;
+    }
+    run->module_bytes += size;
+    JSValue module = JS_Eval(ctx, source, size, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(source);
+    if (JS_IsException(module))
+        return NULL;
+    JSModuleDef *definition = JS_VALUE_GET_PTR(module);
+    JSValue meta = JS_GetImportMeta(ctx, definition);
+    int status = JS_IsException(meta) ? -1 :
+        JS_SetPropertyStr(ctx, meta, "url", JS_NewString(ctx, name));
+    JS_FreeValue(ctx, meta);
+    JS_FreeValue(ctx, module);
+    return status < 0 ? NULL : definition;
+}
+
 static struct script_run *run_scripts(lxb_html_document_t *document, browser_resource_loader load,
                                       void *context, bool live, const char *address)
 {
-    struct { size_t start, size; int type; } scripts[SCRIPT_LIMIT];
+    struct {
+        size_t start, size;
+        int type;
+        char url[BROWSER_URL_BYTES];
+    } scripts[SCRIPT_LIMIT];
     size_t count = 0, used = 0, external = 0;
     lxb_dom_document_t *doc = lxb_dom_interface_document(document);
     lxb_dom_node_t *root = lxb_dom_interface_node(lxb_dom_document_element(doc));
@@ -439,7 +518,11 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
                 source[used + length] = 0;
                 scripts[count].start = used;
                 scripts[count].size = length;
-                scripts[count++].type = type;
+                scripts[count].type = type;
+                scripts[count].url[0] = 0;
+                if (address && href)
+                    resolve_page_link(address, (const char *)href, scripts[count].url, sizeof(scripts[count].url));
+                ++count;
                 used += length + 1;
             }
             free(download);
@@ -454,8 +537,8 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     }
     if (!count)
         return NULL;
-    if (live) {
-        unsigned serial = 0;
+    unsigned serial = 0;
+    {
         for (lxb_dom_node_t *node = root; node;) {
             if (node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
                 char id[16];
@@ -483,7 +566,11 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         return NULL;
     }
     run->document = doc;
-    run->deadline = now_ms() + TIME_LIMIT_MS;
+    run->node_serial = serial;
+    if (address)
+        snprintf(run->address, sizeof(run->address), "%s", address);
+    run->started = now_ms();
+    run->deadline = run->started + TIME_LIMIT_MS;
     run->dom_calls = DOM_CALL_LIMIT;
     JSRuntime *runtime = JS_NewRuntime2(&memory, run);
     if (!runtime) {
@@ -492,6 +579,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         return NULL;
     }
     JS_SetInterruptHandler(runtime, interrupt, run);
+    JS_SetModuleLoaderFunc(runtime, normalize_module, load_module, run);
     JS_SetMaxStackSize(runtime, STACK_LIMIT);
     JS_SetCanBlock(runtime, false);
     JSContext *ctx = JS_NewContext(runtime);
@@ -517,15 +605,19 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
                       JS_NewCFunctionMagic(ctx, schedule_timer, "setInterval", 2, JS_CFUNC_generic_magic, 1));
     JS_SetPropertyStr(ctx, global, "clearTimeout", JS_NewCFunction(ctx, clear_timer, "clearTimeout", 1));
     JS_SetPropertyStr(ctx, global, "clearInterval", JS_NewCFunction(ctx, clear_timer, "clearInterval", 1));
+    JS_SetPropertyStr(ctx, global, "requestAnimationFrame",
+                      JS_NewCFunctionMagic(ctx, schedule_timer, "requestAnimationFrame", 1, JS_CFUNC_generic_magic, 2));
+    JS_SetPropertyStr(ctx, global, "cancelAnimationFrame", JS_NewCFunction(ctx, clear_timer, "cancelAnimationFrame", 1));
+    JS_SetPropertyStr(ctx, global, "__tree", JS_NewCFunction(ctx, dom_tree, "__tree", 4));
     JS_FreeValue(ctx, global);
 
     static const char setup[] =
-        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle,getAttr,setAttr,removeAttr,value,setValue,validate){"
+        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle,getAttr,setAttr,removeAttr,value,setValue,validate,tree){"
         "  if(typeof console==='undefined'){"
         "    globalThis.console={log:function(){},warn:function(){},error:function(){},"
         "      info:function(){},debug:function(){},trace:function(){}};"
         "  }"
-        "  const ready=[], listeners=[];"
+        PAGE_DOM_BOOTSTRAP
         "  function declarations(css){"
         "    const out=[];let start=0,colon=-1,quote='',depth=0;"
         "    for(let i=0;i<=css.length;i++){"
@@ -546,12 +638,10 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "    }return out;"
         "  }"
         "  const normalize=name=>name.startsWith('--')?name:name.toLowerCase();"
-        "  function node(key,selector){"
-        "    key=String(key); if(!has(key,selector))return null;"
-        "    const id=nodeId(key,selector);"
-        "    if(id!==null){ key='[data-xbw-node=\"'+id+'\"]'; selector=true; }"
+        "  function elementWrapper(key){"
+        "    const selector=false;"
         "    const style={get cssText(){return getStyle(key,selector);},"
-        "      set cssText(value){setStyle(key,selector,String(value));},"
+        "      set cssText(value){write('style',value);},"
         "      getPropertyValue(name){name=normalize(String(name));let best;"
         "        for(const entry of declarations(this.cssText))"
         "          if(normalize(entry[0])===name&&(!best||!best[2]||entry[2]))best=entry;"
@@ -569,8 +659,11 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "        rest.push([name,value,!!priority]);"
         "        this.cssText=rest.map(d=>d[0]+':'+d[1]+(d[2]?' !important':'')+';').join('');}};"
         "    const read=name=>getAttr(key,selector,String(name));"
-        "    const write=(name,value)=>setAttr(key,selector,String(name),String(value));"
-        "    const remove=name=>removeAttr(key,selector,String(name));"
+        "    const write=(name,value)=>{name=String(name).toLowerCase();value=String(value);"
+        "      const oldValue=records.size?read(name):null;setAttr(key,selector,name,value);"
+        "      mutation('attributes',wrap(key),{attributeName:name,oldValue});};"
+        "    const remove=name=>{name=String(name).toLowerCase();const oldValue=read(name);"
+        "      if(oldValue!==null){removeAttr(key,selector,name);mutation('attributes',wrap(key),{attributeName:name,oldValue});}};"
         "    const tokens=()=>[...new Set((read('class')||'').split(/[\\t\\n\\f\\r ]+/).filter(Boolean))];"
         "    const token=value=>{value=String(value);if(!value||/[\\t\\n\\f\\r ]/.test(value))"
         "      throw new TypeError('Invalid class token');return value;};"
@@ -580,54 +673,31 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "      toggle(value,force){value=token(value);const present=this.contains(value);"
         "        const next=arguments.length>1?!!force:!present;"
         "        if(next!==present){if(next)this.add(value);else this.remove(value);}return next;}};"
-        "    const eventTypes=['click','input','change','submit','invalid'];"
         "    return {get checked(){return read('checked')!=null;},get value(){return value(key,selector);},set value(v){setValue(key,selector,String(v));},get style(){return style;},get classList(){return classList;},"
         "      checkValidity(){return validate(key,selector,false);},reportValidity(){return validate(key,selector,true);},"
         "      getAttribute:read,setAttribute:write,removeAttribute:remove,hasAttribute:name=>read(name)!=null,"
-        "      addEventListener(type,fn,options){"
-        "        if(id===null||!eventTypes.includes(type)||typeof fn!=='function'||"
-        "           options===true||(options&&options.capture)||listeners.length>=64)return;"
-        "        if(!listeners.some(entry=>entry[0]===id&&entry[1]===type&&entry[2]===fn))"
-        "          listeners.push([id,type,fn,!!(options&&options.once)]);},"
-        "      removeEventListener(type,fn,options){"
-        "        if(!eventTypes.includes(type)||options===true||(options&&options.capture))return;"
-        "        const at=listeners.findIndex(entry=>entry[0]===id&&entry[1]===type&&entry[2]===fn);"
-        "        if(at>=0)listeners.splice(at,1);},"
         "      get textContent(){return text(key,selector);},"
-        "      set textContent(value){setText(key,selector,String(value));},"
+        "      set textContent(value){"
+        "        const target=wrap(key), watched=records.size>0, isText=target.nodeType===3;"
+        "        const oldValue=watched&&isText?text(key,selector):null;"
+        "        const removedNodes=watched&&!isText?target.childNodes:[];"
+        "        setText(key,selector,String(value ?? ''));"
+        "        if(watched)mutation(isText?'characterData':'childList',target,"
+        "          isText?{oldValue}:{removedNodes,addedNodes:target.childNodes});},"
         "      get className(){return getClass(key,selector);},"
-        "      set className(value){setClass(key,selector,String(value));},"
+        "      set className(value){write('class',value);},"
         "      get hidden(){return hidden(key,selector);},"
-        "      set hidden(value){setHidden(key,selector,!!value);}};"
+        "      set hidden(value){if(value)write('hidden','');else remove('hidden');}};"
         "  }"
         "  globalThis.window=globalThis;"
         "  for(const name of ['setTimeout','setInterval']){"
         "    const schedule=globalThis[name];"
         "    globalThis[name]=(fn,delay,...args)=>schedule("
         "      typeof fn==='function'&&args.length?()=>fn.apply(globalThis,args):fn,delay);}"
-        "  globalThis.document={getElementById:id=>node(id,false),querySelector:key=>node(key,true),"
-        "    addEventListener:(type,fn)=>{if(type==='DOMContentLoaded'&&typeof fn==='function'&&ready.length<32)ready.push(fn);}};"
-        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr','__value','__setValue','__validate'])delete globalThis[key];"
-        "  return (path,formChange,submitter,invalid)=>{if(path===undefined){for(const fn of ready)fn.call(document,{type:'DOMContentLoaded'});return;}"
-        "    const byId=id=>node('[data-xbw-node=\"'+id+'\"]',true);"
-        "    for(const type of invalid?['invalid']:submitter?['submit']:formChange?['input','change']:['click']){"
-        "    let stopped=false,immediate=false,canceled=false;"
-        "    const event={type,target:byId(path[0]),currentTarget:null,bubbles:!invalid,"
-        "      cancelable:!!submitter||invalid,get defaultPrevented(){return canceled;},"
-        "      preventDefault(){if(submitter||invalid)canceled=true;},"
-        "      stopPropagation(){stopped=true;},stopImmediatePropagation(){stopped=immediate=true;}};"
-        "    if(submitter)event.submitter=byId(submitter);"
-        "    const pending=listeners.slice();"
-        "    try{for(const id of path){"
-        "      event.currentTarget=byId(id);"
-        "      for(const entry of pending){"
-        "        const at=listeners.indexOf(entry);"
-        "        if(entry[0]===id&&entry[1]===type&&at>=0){"
-        "          if(entry[3])listeners.splice(at,1);"
-        "          try{entry[2].call(event.currentTarget,event);}catch(error){console.error(error);}}"
-        "        if(immediate)break;}"
-        "      if(stopped)break;}}finally{event.currentTarget=null;}if(canceled)return true;}return false;};"
-        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle,__getAttr,__setAttr,__removeAttr,__value,__setValue,__validate);";
+        "  initializeDocument();"
+        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr','__value','__setValue','__validate','__tree'])delete globalThis[key];"
+        "  return nativeEvent;"
+        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle,__getAttr,__setAttr,__removeAttr,__value,__setValue,__validate,__tree);";
     if (live) {
         run->fetch = script_fetch_open(ctx, address, browser_ca_file());
         if (run->fetch) {
@@ -644,8 +714,14 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     } else {
         run->dispatch = ready;
         for (size_t i = 0; i < count && !interrupt(ctx, run); ++i) {
-            char filename[24];
-            snprintf(filename, sizeof(filename), "<inline-%u>", (unsigned)i);
+            char filename[BROWSER_URL_BYTES + 24];
+            if (scripts[i].url[0])
+                snprintf(filename, sizeof(filename), "%s", scripts[i].url);
+            else if (run->address[0])
+                snprintf(filename, sizeof(filename), "%.*s#inline-%u",
+                         (int)strcspn(run->address, "#"), run->address, (unsigned)i);
+            else
+                snprintf(filename, sizeof(filename), "<inline-%u>", (unsigned)i);
             JSValue result = JS_Eval(ctx, source + scripts[i].start, scripts[i].size,
                                      filename, scripts[i].type);
             if (JS_IsException(result))
@@ -700,7 +776,7 @@ static void call_event(struct script_run *run, lxb_dom_node_t *target, bool form
     }
     unsigned count = 0;
     for (lxb_dom_node_t *node = target;
-         node && count < (invalid ? 1u : 64u); node = node->parent) {
+         node && count < 1u; node = node->parent) {
         if (node->type != LXB_DOM_NODE_TYPE_ELEMENT)
             continue;
         size_t size = 0;
@@ -753,12 +829,12 @@ static void finish_event(struct script_run *run)
     }
 }
 
-static bool dispatch_event(struct script_run *run, lxb_dom_node_t *target, bool form_change)
+static bool dispatch_event(struct script_run *run, lxb_dom_node_t *target, bool form_change, bool *canceled)
 {
     if (!run || !target)
         return false;
     begin_event(run);
-    call_event(run, target, form_change, NULL, false, NULL);
+    call_event(run, target, form_change, NULL, false, canceled);
     finish_event(run);
     return run->changed;
 }
@@ -802,14 +878,27 @@ static lxb_dom_node_t *event_target(struct script_run *run, const char *id)
     return element ? lxb_dom_interface_node(element) : NULL;
 }
 
-bool browser_script_click(struct script_run *run, const char *id)
+bool browser_script_click(struct script_run *run, const char *id, bool *canceled)
 {
-    return dispatch_event(run, event_target(run, id), false);
+    *canceled = false;
+    return dispatch_event(run, event_target(run, id), false, canceled);
+}
+
+bool browser_script_set_form_value(struct script_run *run, lxb_dom_node_t *node, const char *value)
+{
+    if (!node)
+        return false;
+    if (run && node->local_name == LXB_TAG_TEXTAREA) {
+        const size_t size = strlen(value);
+        return form_control_kind(node) == FORM_CONTROL_TEXT && size < 512 &&
+               dom_set_text(run, node, (const lxb_char_t *)value, size);
+    }
+    return form_control_set_value(node, value);
 }
 
 bool browser_script_form_changed(struct script_run *run, const char *id)
 {
-    return dispatch_event(run, event_target(run, id), true);
+    return dispatch_event(run, event_target(run, id), true, NULL);
 }
 
 bool browser_script_submit(struct script_run *run, lxb_dom_node_t *form,
@@ -896,7 +985,9 @@ bool browser_script_tick(struct script_run *run)
             next->id = 0;
         }
         JSValue global = JS_GetGlobalObject(ctx);
-        JSValue result = JS_Call(ctx, callback, global, 0, NULL);
+        JSValue timestamp = JS_NewFloat64(ctx, (double)(now - run->started));
+        JSValue result = JS_Call(ctx, callback, global, next->animation ? 1 : 0, &timestamp);
+        JS_FreeValue(ctx, timestamp);
         if (JS_IsException(result))
             free_exception(ctx);
         JS_FreeValue(ctx, result);

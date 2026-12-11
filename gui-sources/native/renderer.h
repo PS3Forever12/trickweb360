@@ -56,7 +56,7 @@ bool live_markup_submit(struct live_markup *page, const char *node_id, const cha
                         const char *base_href, struct form_submission *out, bool *changed, bool *missing_required);
 bool live_markup_take_validation_hint(struct live_markup *page);
 bool live_markup_form_changed(struct live_markup *page, const char *node_id);
-bool live_markup_click(struct live_markup *page, const char *node_id);
+bool live_markup_click(struct live_markup *page, const char *node_id, bool *canceled);
 void live_markup_close(struct live_markup *page);
 
 void render_html_test(const char *html, size_t length, char *out, size_t capacity);

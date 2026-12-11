@@ -147,6 +147,7 @@ struct navigation {
     unsigned prepass_images;
     struct live_markup *live;
     char live_event[16];
+    char live_click_url[BROWSER_URL_BYTES];
     bool live_timer;
     bool live_form_change;
 #ifdef XB360_LAYOUT_HTMLAYOUT
@@ -590,16 +591,23 @@ static void *navigate(void *context)
         nav->live_timer = false;
         const bool form_change = nav->live_form_change;
         nav->live_form_change = false;
+        bool canceled = false;
         const bool changed = form_change ? live_markup_form_changed(nav->live, nav->live_event) :
                              timer ? live_markup_tick(nav->live) :
-                                     live_markup_click(nav->live, nav->live_event);
-        if (changed) {
-            const bool external = strncmp(nav->url, "about:", 6) != 0;
-            if (snapshot_layout(nav, external ? nav->effective_url : nav->url, external))
-                xsdk_log_write("Live DOM: %s repainted the current document", form_change ? "form change" : timer ? "timer" : "click");
-        }
+                                     live_markup_click(nav->live, nav->live_event, &canceled);
         nav->live_event[0] = 0;
-        goto done;
+        const bool follow = nav->live_click_url[0] && !canceled && !atomic_load(&nav->cancel);
+        if (follow)
+            snprintf(nav->url, sizeof(nav->url), "%s", nav->live_click_url);
+        nav->live_click_url[0] = 0;
+        if (!follow) {
+            if (changed) {
+                const bool external = strncmp(nav->url, "about:", 6) != 0;
+                if (snapshot_layout(nav, external ? nav->effective_url : nav->url, external))
+                    xsdk_log_write("Live DOM: %s repainted the current document", form_change ? "form change" : timer ? "timer" : "click");
+            }
+            goto done;
+        }
     }
 #endif
     bool scripts = false, text_mode = false, stream = false, site_mode = false;
@@ -2003,6 +2011,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 nav->requested = false;
 #ifdef XB360_LAYOUT
                 nav->live_event[0] = 0;
+                nav->live_click_url[0] = 0;
                 nav->live_form_change = false;
 #ifdef XB360_LAYOUT_HTMLAYOUT
                 nav->missing_required = false;
@@ -2486,7 +2495,12 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                         !strncmp(nav->url, "site:", 5) ? "site:" : "";
                                     const char *base = nav->effective_url[0] ? nav->effective_url : NULL;
                                     if (!resolve_page_link(base, href, target, sizeof(target) - strlen(prefix))) {
-                                        snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, target);
+                                        if (nav->live && id[0]) {
+                                            snprintf(nav->live_event, sizeof(nav->live_event), "%s", id);
+                                            snprintf(nav->live_click_url, sizeof(nav->live_click_url), "%s%s", prefix, target);
+                                        } else {
+                                            snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, target);
+                                        }
                                         submit = true;
                                     }
                                 }
@@ -2774,6 +2788,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
 #endif
 #ifdef XB360_LAYOUT
                 nav->live_event[0] = 0;
+                nav->live_click_url[0] = 0;
                 nav->live_form_change = false;
 #endif
                 snprintf(nav->result, sizeof(nav->result), "Could not start navigation.");
@@ -2817,7 +2832,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             panel == PAGE && screen == SCREEN_BROWSER && nav->live) {
             const uint64_t now = monotonic_ms();
             if (nav->live_form_change || now >= next_timer_poll) {
-                next_timer_poll = now + 50;
+                next_timer_poll = now + 16;
                 if (nav->live_form_change || live_markup_timer_due(nav->live)) {
                     nav->live_timer = !nav->live_form_change;
                     atomic_store(&nav->cancel, false);
