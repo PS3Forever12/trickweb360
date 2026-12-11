@@ -137,7 +137,7 @@ static lxb_dom_element_t *lookup(struct script_run *run, const char *name, size_
 }
 
 enum dom_operation { DOM_EXISTS, DOM_TEXT, DOM_SET_TEXT, DOM_HIDDEN, DOM_SET_HIDDEN,
-                     DOM_CLASS, DOM_SET_CLASS, DOM_NODE_ID, DOM_STYLE, DOM_SET_STYLE };
+                     DOM_CLASS, DOM_SET_CLASS, DOM_NODE_ID, DOM_STYLE, DOM_SET_STYLE , DOM_GET_ATTRIBUTE, DOM_SET_ATTRIBUTE, DOM_REMOVE_ATTRIBUTE};
 
 static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int operation)
 {
@@ -159,6 +159,54 @@ static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         return JS_NewBool(ctx, element != NULL);
     if (!element)
         return JS_UNDEFINED;
+    if (operation >= DOM_GET_ATTRIBUTE && argc >= 3) {
+        size_t attr_size = 0, value_size = 0;
+        const char *attr = JS_ToCStringLen(ctx, &attr_size, argv[2]);
+        if (!attr)
+            return JS_EXCEPTION;
+        bool valid = attr_size > 0 && attr_size <= 96;
+        for (size_t i = 0; i < attr_size && valid; ++i) {
+            unsigned char c = (unsigned char)attr[i];
+            valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':';
+        }
+        if (!valid || !strcasecmp(attr, "data-xbw-node")) {
+            JS_FreeCString(ctx, attr);
+            return operation == DOM_GET_ATTRIBUTE ? JS_NULL :
+                   JS_ThrowTypeError(ctx, "Invalid or reserved attribute name");
+        }
+        JSValue result = JS_UNDEFINED;
+        const lxb_char_t *key = (const lxb_char_t *)attr;
+        if (operation == DOM_GET_ATTRIBUTE) {
+            const lxb_char_t *value = lxb_dom_element_get_attribute(element, key, attr_size, &value_size);
+            result = value && value_size <= 4096 ?
+                     JS_NewStringLen(ctx, (const char *)value, value_size) : JS_NULL;
+        } else if (operation == DOM_REMOVE_ATTRIBUTE) {
+            if (lxb_dom_element_has_attribute(element, key, attr_size)) {
+                lxb_dom_element_remove_attribute(element, key, attr_size);
+                run->changed = true;
+            }
+        } else if (argc >= 4) {
+            /* The wrapper converts arguments before native lookup. */
+            if (!JS_IsString(argv[3])) {
+                JS_FreeCString(ctx, attr);
+                return JS_ThrowTypeError(ctx, "Attribute value must be a string");
+            }
+            const char *value = JS_ToCStringLen(ctx, &value_size, argv[3]);
+            if (!value)
+                result = JS_EXCEPTION;
+            else {
+                if (value_size <= 4096 && lxb_dom_element_set_attribute(
+                        element, key, attr_size, (const lxb_char_t *)value, value_size))
+                    run->changed = true;
+                else
+                    result = JS_ThrowRangeError(ctx, "Attribute unavailable or too large");
+                JS_FreeCString(ctx, value);
+            }
+        }
+        JS_FreeCString(ctx, attr);
+        return result;
+    }
     lxb_dom_node_t *node = lxb_dom_interface_node(element);
     if (operation == DOM_NODE_ID) {
         size_t length = 0;
@@ -352,14 +400,14 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     run->context = ctx;
     JS_SetContextOpaque(ctx, run);
     JSValue global = JS_GetGlobalObject(ctx);
-    const char *const names[] = {"__has", "__text", "__setText", "__hidden", "__setHidden", "__class", "__setClass", "__nodeId", "__style", "__setStyle"};
+    const char *const names[] = {"__has", "__text", "__setText", "__hidden", "__setHidden", "__class", "__setClass", "__nodeId", "__style", "__setStyle", "__getAttr", "__setAttr", "__removeAttr"};
     for (int i = 0; i < (int)(sizeof(names) / sizeof(*names)); ++i)
         JS_SetPropertyStr(ctx, global, names[i],
                           JS_NewCFunctionMagic(ctx, dom_access, names[i], 3, JS_CFUNC_generic_magic, i));
     JS_FreeValue(ctx, global);
 
     static const char setup[] =
-        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle){"
+        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle,getAttr,setAttr,removeAttr){"
         "  if(typeof console==='undefined'){"
         "    globalThis.console={log:function(){},warn:function(){},error:function(){},"
         "      info:function(){},debug:function(){},trace:function(){}};"
@@ -407,7 +455,21 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "        const rest=declarations(this.cssText).filter(d=>normalize(d[0])!==name);"
         "        rest.push([name,value,!!priority]);"
         "        this.cssText=rest.map(d=>d[0]+':'+d[1]+(d[2]?' !important':'')+';').join('');}};"
-        "    return {get style(){return style;},addEventListener(type,fn){"
+        "    const read=name=>getAttr(key,selector,String(name));"
+        "    const write=(name,value)=>setAttr(key,selector,String(name),String(value));"
+        "    const remove=name=>removeAttr(key,selector,String(name));"
+        "    const tokens=()=>[...new Set((read('class')||'').split(/[\\t\\n\\f\\r ]+/).filter(Boolean))];"
+        "    const token=value=>{value=String(value);if(!value||/[\\t\\n\\f\\r ]/.test(value))"
+        "      throw new TypeError('Invalid class token');return value;};"
+        "    const classList={contains(value){return tokens().includes(token(value));},"
+        "      add(...values){const adding=values.map(token);write('class',[...new Set([...tokens(),...adding])].join(' '));},"
+        "      remove(...values){const removing=values.map(token);write('class',tokens().filter(v=>!removing.includes(v)).join(' '));},"
+        "      toggle(value,force){value=token(value);const present=this.contains(value);"
+        "        const next=arguments.length>1?!!force:!present;"
+        "        if(next!==present){if(next)this.add(value);else this.remove(value);}return next;}};"
+        "    return {get style(){return style;},get classList(){return classList;},"
+        "      getAttribute:read,setAttribute:write,removeAttribute:remove,hasAttribute:name=>read(name)!=null,"
+        "      addEventListener(type,fn){"
         "      if(id!==null&&type==='click'&&typeof fn==='function'&&listeners.length<64)listeners.push([id,fn]);},"
         "      get textContent(){return text(key,selector);},"
         "      set textContent(value){setText(key,selector,String(value));},"
@@ -419,7 +481,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "  globalThis.window=globalThis;"
         "  globalThis.document={getElementById:id=>node(id,false),querySelector:key=>node(key,true),"
         "    addEventListener:(type,fn)=>{if(type==='DOMContentLoaded'&&typeof fn==='function'&&ready.length<32)ready.push(fn);}};"
-        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle'])delete globalThis[key];"
+        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr'])delete globalThis[key];"
         "  return path=>{if(path===undefined){for(const fn of ready)fn.call(document,{type:'DOMContentLoaded'});return;}"
         "    const byId=id=>node('[data-xbw-node=\"'+id+'\"]',true);"
         "    let stopped=false,immediate=false;"
@@ -432,7 +494,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "        if(entry[0]===id)entry[1].call(event.currentTarget,event);"
         "        if(immediate)break;}"
         "      if(stopped)break;}}finally{event.currentTarget=null;}};"
-        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle);";
+        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle,__getAttr,__setAttr,__removeAttr);";
     JSValue ready = JS_Eval(ctx, setup, sizeof(setup) - 1, "<dom>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(ready)) {
         free_exception(ctx);

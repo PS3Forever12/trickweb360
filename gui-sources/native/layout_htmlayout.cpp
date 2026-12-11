@@ -527,7 +527,20 @@ struct engine {
         return href;
     }
 
-    bool fetch_css(const std::string &href, const std::string &against, const char *what)
+    static std::string sheet_for_media(std::string css, const std::string &media)
+    {
+        if (media.empty())
+            return css;
+        /* The attribute is a media query list. Reject tokens that can close
+         * the wrapper or add rules outside it. */
+        if (media.size() > 1024 || media.find_first_of("{};") != std::string::npos ||
+            media.find("/*") != std::string::npos || media.find('\\') != std::string::npos)
+            return {};
+        return "@media " + media + " {\n" + css + "\n}";
+    }
+
+    bool fetch_css(const std::string &href, const std::string &against,
+                   const char *what, const std::string &media)
     {
         if (!load || stylesheets >= css_file_limit || css_bytes >= css_byte_limit) {
             ++css_skipped;
@@ -553,8 +566,11 @@ struct engine {
             ++css_skipped;
             return false;
         }
-        css_texts.emplace_back(body, size);
-        std::free(body);
+        std::unique_ptr<char, decltype(&std::free)> owned(body, &std::free);
+        auto stylesheet = sheet_for_media(std::string(body, size), media);
+        if (stylesheet.empty())
+            return false;
+        css_texts.push_back(std::move(stylesheet));
         ++stylesheets;
         css_bytes += size;
         log("layout: css fetch=%u ms bytes=%zu total=%zu %s href=%.96s", ms_since(t0), size, css_bytes, what,
@@ -686,7 +702,7 @@ struct engine {
                 std::string body = text_of(child);
                 if (!body.empty() && stylesheets < css_file_limit && css_bytes + body.size() <= css_byte_limit) {
                     css_bytes += body.size();
-                    css_texts.push_back(std::move(body));
+                    css_texts.push_back(sheet_for_media(std::move(body), attribute(child, "media")));
                     ++stylesheets;
                 }
                 continue;
@@ -695,11 +711,22 @@ struct engine {
                 std::string rel = attribute(child, "rel");
                 for (auto &c : rel)
                     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                std::string disabled = attribute(child, "disabled");
-                if (rel.find("stylesheet") != std::string::npos && disabled.empty()) {
+                const auto has_rel = [&rel](const char *token) {
+                    const size_t length = std::strlen(token);
+                    for (size_t pos = 0; (pos = rel.find(token, pos)) != std::string::npos; ++pos) {
+                        if ((!pos || std::isspace(static_cast<unsigned char>(rel[pos - 1]))) &&
+                            (pos + length == rel.size() ||
+                             std::isspace(static_cast<unsigned char>(rel[pos + length]))))
+                            return true;
+                    }
+                    return false;
+                };
+                if (has_rel("stylesheet") && !has_rel("alternate") &&
+                    !lxb_dom_element_has_attribute(lxb_dom_interface_element(child),
+                                                   reinterpret_cast<const lxb_char_t *>("disabled"), 8)) {
                     std::string href = attribute(child, "href");
                     if (!href.empty())
-                        fetch_css(href, css_base, "link");
+                        fetch_css(href, css_base, "link", attribute(child, "media"));
                 }
                 continue;
             }
@@ -1883,6 +1910,46 @@ extern "C" int browser_layout_scroll_position(const struct browser_layout *layou
 {
     const engine *e = reinterpret_cast<const engine *>(layout);
     return e ? e->scroll : 0;
+}
+
+extern "C" bool browser_layout_hit_search_field(struct browser_layout *layout, unsigned x, unsigned y,
+                                                 const char *name, const char *action)
+{
+    auto *e = reinterpret_cast<engine *>(layout);
+    if (!e || !e->doc || !name || !*name || !action || x >= e->canvas_width || y >= e->canvas_height)
+        return false;
+    try {
+        const float scale = e->display_scale > 0.01f ? e->display_scale : 1.0f;
+        hl_node *hit = hl_document_hit_test(e->doc, x / scale, (y + e->scroll) / scale);
+        auto *ref = hit ? static_cast<node_ref *>(hl_node_get_userdata(hit)) : nullptr;
+        if (!ref || ref->tag != "input" || e->attribute(ref->dom, "name") != name)
+            return false;
+        const std::string type = e->attribute(ref->dom, "type");
+        if (!type.empty() && type != "text" && type != "search")
+            return false;
+        auto *input = lxb_dom_interface_element(ref->dom);
+        if (lxb_dom_element_has_attribute(input, reinterpret_cast<const lxb_char_t *>("disabled"), 8) ||
+            lxb_dom_element_has_attribute(input, reinterpret_cast<const lxb_char_t *>("readonly"), 8) ||
+            lxb_dom_element_has_attribute(input, reinterpret_cast<const lxb_char_t *>("form"), 4))
+            return false;
+        for (auto *parent = ref->dom->parent; parent; parent = parent->parent) {
+            if (parent->type != LXB_DOM_NODE_TYPE_ELEMENT)
+                continue;
+            if (parent->local_name == LXB_TAG_FIELDSET &&
+                lxb_dom_element_has_attribute(lxb_dom_interface_element(parent),
+                                              reinterpret_cast<const lxb_char_t *>("disabled"), 8))
+                return false;
+            if (parent->local_name != LXB_TAG_FORM)
+                continue;
+            std::string method = e->attribute(parent, "method");
+            for (char &c : method)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return (method.empty() || method == "get") && e->attribute(parent, "action") == action;
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
 }
 
 extern "C" bool browser_layout_click_target(struct browser_layout *layout, unsigned x, unsigned y,

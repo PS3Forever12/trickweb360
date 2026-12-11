@@ -2531,6 +2531,13 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                             unsigned x = page_x, y = page_y;
                             char href[BROWSER_URL_BYTES], target[BROWSER_URL_BYTES];
                             char id[16] = {0};
+#ifdef XB360_LAYOUT_HTMLAYOUT
+                            if (browser_layout_hit_search_field(nav->layout, x, y, nav->links.form.name,
+                                                               nav->links.form.action)) {
+                                xsdk_log_write("input: A opens keyboard for page search field");
+                                action = SEARCH_PAGE;
+                            } else
+#endif
                             if (browser_layout_click_target(nav->layout, x, y, href, sizeof(href), id, sizeof(id))) {
                                 bool media_demo = !strcmp(nav->url, "about:layout") || !strcmp(nav->url, "about:test36") ||
                                                   !strcmp(nav->url, "about:test37");

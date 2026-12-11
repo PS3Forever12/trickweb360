@@ -31,6 +31,10 @@ struct browser_layout *browser_layout_open_viewport(const char *html, size_t len
 void browser_layout_close(struct browser_layout *layout);
 bool browser_layout_scroll(struct browser_layout *layout, int delta, struct browser_image *image);
 int browser_layout_scroll_position(const struct browser_layout *layout);
+#ifdef XB360_LAYOUT_HTMLAYOUT
+bool browser_layout_hit_search_field(struct browser_layout *layout, unsigned x, unsigned y,
+                                     const char *name, const char *action);
+#endif
 bool browser_layout_click_target(struct browser_layout *layout, unsigned x, unsigned y,
                                  char *out, size_t capacity, char *node, size_t node_capacity);
 bool browser_layout_click(struct browser_layout *layout, unsigned x, unsigned y, char *out, size_t capacity);
