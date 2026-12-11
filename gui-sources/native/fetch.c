@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "transport.h"
+#include <xsdk/log.h>
 
 enum {
     FETCH_JOBS = 32,
@@ -124,6 +125,8 @@ static void *fetch_worker(void *arg)
         int failed = transport_fetch_http(url, method, headers, header_count,
                                           request_body, request_size, &page,
                                           error, sizeof(error));
+        xsdk_log_write("js: http %s -> %ld bytes=%zu err=%s", method, page.status, page.size,
+                       failed ? error : "-");
         free(request_body);
 
         pthread_mutex_lock(&lock);
@@ -331,6 +334,7 @@ static JSValue js_fetch(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     memcpy(job->url, url_text, url_length + 1);
     JS_FreeCString(ctx, url_text);
     strcpy(job->method, "GET");
+    xsdk_log_write("js: fetch %s", job->url);
 
     const char *failure = NULL;
     if (argc > 1 && JS_IsObject(argv[1])) {
@@ -452,6 +456,7 @@ bool fetch_register(JSContext *ctx, JSRuntime *rt)
         return false;
     g_ctx = ctx;
     g_rt = rt;
+    xsdk_log_write("js: fetch registered");
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "fetch",
                       JS_NewCFunction(ctx, js_fetch, "fetch", 2));
@@ -547,6 +552,7 @@ void fetch_poll(void)
         }
         struct fetch_job *job = &jobs[index];
         int state = job->state;
+        xsdk_log_write("js: poll state=%d status=%ld bytes=%zu", state, job->status, job->result_size);
         JSValue resolve = job->resolve;
         JSValue reject = job->reject;
         char *body = job->result;

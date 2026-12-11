@@ -331,7 +331,16 @@ static JSValue js_console_log(JSContext *ctx, JSValueConst self, int argc, JSVal
 }
 
 static void free_exception(JSContext *ctx)
-{    JSValue error = JS_GetException(ctx);
+{
+    JSValue error = JS_GetException(ctx);
+    const char *text = JS_ToCString(ctx, error);
+    if (text) {
+        xsdk_log_write("js: error: %.200s", text);
+        JS_FreeCString(ctx, text);
+    } else {
+        xsdk_log_write("js: error: (unprintable)");
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
     JS_FreeValue(ctx, error);
 }
 
@@ -394,6 +403,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     size_t count = 0, used = 0, external = 0;
     lxb_dom_document_t *doc = lxb_dom_interface_document(document);
     lxb_dom_node_t *root = lxb_dom_interface_node(lxb_dom_document_element(doc));
+    xsdk_log_write("js: run live=%d", (int)live);
     if (!root)
         return NULL;
     char *source = NULL;
@@ -440,6 +450,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
             node = node == root ? NULL : node->next;
         }
     }
+    xsdk_log_write("js: collected scripts=%d used=%zu live=%d", count, used, (int)live);
     if (!count)
         return NULL;
     if (live) {
@@ -615,8 +626,10 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     fetch_note_js_busy(1);
     JSValue ready = JS_Eval(ctx, setup, sizeof(setup) - 1, "<dom>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(ready)) {
+        xsdk_log_write("js: setup failed");
         free_exception(ctx);
     } else {
+        xsdk_log_write("js: setup ok");
         for (size_t i = 0; i < count && !interrupt(ctx, run); ++i) {
             char filename[24];
             snprintf(filename, sizeof(filename), "<inline-%u>", (unsigned)i);
