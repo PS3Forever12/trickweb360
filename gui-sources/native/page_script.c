@@ -420,9 +420,18 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "  globalThis.document={getElementById:id=>node(id,false),querySelector:key=>node(key,true),"
         "    addEventListener:(type,fn)=>{if(type==='DOMContentLoaded'&&typeof fn==='function'&&ready.length<32)ready.push(fn);}};"
         "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle'])delete globalThis[key];"
-        "  return id=>{if(id===undefined){for(const fn of ready)fn.call(document,{type:'DOMContentLoaded'});return;}"
-        "    const target=node('[data-xbw-node=\"'+id+'\"]',true);"
-        "    for(const entry of listeners.slice())if(entry[0]===id)entry[1].call(target,{type:'click',target});};"
+        "  return path=>{if(path===undefined){for(const fn of ready)fn.call(document,{type:'DOMContentLoaded'});return;}"
+        "    const byId=id=>node('[data-xbw-node=\"'+id+'\"]',true);"
+        "    let stopped=false,immediate=false;"
+        "    const event={type:'click',target:byId(path[0]),currentTarget:null,bubbles:true,"
+        "      stopPropagation(){stopped=true;},stopImmediatePropagation(){stopped=immediate=true;}};"
+        "    const pending=listeners.slice();"
+        "    try{for(const id of path){"
+        "      event.currentTarget=byId(id);"
+        "      for(const entry of pending){"
+        "        if(entry[0]===id)entry[1].call(event.currentTarget,event);"
+        "        if(immediate)break;}"
+        "      if(stopped)break;}}finally{event.currentTarget=null;}};"
         "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle);";
     JSValue ready = JS_Eval(ctx, setup, sizeof(setup) - 1, "<dom>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(ready)) {
@@ -483,10 +492,36 @@ bool browser_script_click(struct script_run *run, const char *id)
     run->interrupt_checks = 0;
     run->dom_calls = DOM_CALL_LIMIT;
     run->changed = false;
-    JSValue argument = JS_NewString(run->context, id);
-    if (JS_IsException(argument)) {
-        free_exception(run->context);
+    char selector[40];
+    int length = snprintf(selector, sizeof(selector), "[data-xbw-node=\"%s\"]", id);
+    if (length <= 0 || (size_t)length >= sizeof(selector))
         return false;
+    lxb_dom_element_t *target = lookup(run, selector, (size_t)length, true);
+    if (!target)
+        return false;
+
+    JSContext *ctx = run->context;
+    JSValue argument = JS_NewArray(ctx);
+    if (JS_IsException(argument)) {
+        free_exception(ctx);
+        return false;
+    }
+    unsigned count = 0;
+    for (lxb_dom_node_t *node = lxb_dom_interface_node(target);
+         node && count < 64; node = node->parent) {
+        if (node->type != LXB_DOM_NODE_TYPE_ELEMENT)
+            continue;
+        size_t size = 0;
+        const lxb_char_t *serial = lxb_dom_element_get_attribute(
+            lxb_dom_interface_element(node), (const lxb_char_t *)"data-xbw-node", 13, &size);
+        if (!serial)
+            continue;
+        if (JS_SetPropertyUint32(ctx, argument, count++,
+                                 JS_NewStringLen(ctx, (const char *)serial, size)) < 0) {
+            JS_FreeValue(ctx, argument);
+            free_exception(ctx);
+            return false;
+        }
     }
     JSValue result = JS_Call(run->context, run->dispatch, JS_UNDEFINED, 1, &argument);
     if (JS_IsException(result))
