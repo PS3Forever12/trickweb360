@@ -10,7 +10,7 @@
 /* Texture shaders used by the XSDK texture sample. */
 #include "texture_shaders.h"
 
-static struct {
+struct image_view_state {
     XsdkTexture texture[2];
     uint32_t last_fence, slot_fence[2];
     unsigned active;
@@ -21,7 +21,11 @@ static struct {
     uint64_t started_ms;
     struct media_rect rect;
     bool used;
-} view;
+};
+
+static struct image_view_state main_view, layer_view;
+static struct image_view_state *current_view = &main_view;
+#define view (*current_view)
 
 static void clear_view(void)
 {
@@ -39,6 +43,10 @@ static void clear_view(void)
 
 void browser_image_view_close(void)
 {
+    current_view = &layer_view;
+    if (!view.used || NT_SUCCESS(xsdk_gpu_wait(view.last_fence, 1000)))
+        clear_view();
+    current_view = &main_view;
     if (!view.used || NT_SUCCESS(xsdk_gpu_wait(view.last_fence, 1000)))
         clear_view();
 }
@@ -123,8 +131,8 @@ bool browser_image_draw(const struct browser_image *image, unsigned width, unsig
     return browser_image_draw_rect(image, width, height, rect);
 }
 
-bool browser_image_draw_rect(const struct browser_image *image, unsigned width, unsigned height,
-                             struct media_rect rect)
+static bool prepare_image(const struct browser_image *image, unsigned width, unsigned height,
+                          struct media_rect rect, bool exact)
 {
     if (!image->pixels || !rect.width || !rect.height)
         return false;
@@ -145,6 +153,11 @@ bool browser_image_draw_rect(const struct browser_image *image, unsigned width, 
             upload_frame(image, frame);
         }
     }
+    return !exact || (view.revision == image->revision && view.frame == frame);
+}
+
+static void draw_prepared_image(void)
+{
     xsdk_gpu_set_shaders(&view.vertex, &view.pixel);
     xsdk_gpu_set_vertices(0, xsdk_gpu_address(view.vertices), 6 * 24);
     xsdk_gpu_set_texture(0, &view.texture[view.active], &view.sampler);
@@ -152,5 +165,44 @@ bool browser_image_draw_rect(const struct browser_image *image, unsigned width, 
     view.last_fence = xsdk_gpu_fence();
     view.slot_fence[view.active] = view.last_fence;
     view.used = true;
+}
+
+bool browser_image_draw_rect(const struct browser_image *image, unsigned width, unsigned height,
+                             struct media_rect rect)
+{
+    if (!prepare_image(image, width, height, rect, false))
+        return false;
+    draw_prepared_image();
+    return true;
+}
+
+bool browser_image_composite(const struct browser_image *base, const struct browser_image *overlay,
+                             unsigned width, unsigned height, struct media_rect rect)
+{
+    // Prepare both textures before drawing either layer.
+    if (!prepare_image(base, width, height, rect, true))
+        return false;
+    current_view = &layer_view;
+    const bool ready = prepare_image(overlay, width, height, rect, true);
+    current_view = &main_view;
+    if (!ready)
+        return false;
+
+    draw_prepared_image();
+    XsdkBlendState blend, opaque;
+    const XsdkBlend settings = {
+        .color_source = XSDK_BLEND_ONE, .color_dest = XSDK_BLEND_ONE_MINUS_SRC_ALPHA,
+        .color_op = XSDK_BLEND_OP_ADD, .alpha_source = XSDK_BLEND_ONE,
+        .alpha_dest = XSDK_BLEND_ONE_MINUS_SRC_ALPHA, .alpha_op = XSDK_BLEND_OP_ADD, .write_mask = XSDK_WRITE_ALL
+    };
+    XsdkBlend reset = settings;
+    reset.color_dest = reset.alpha_dest = XSDK_BLEND_ZERO;
+    xsdk_gpu_blend_state(&blend, &settings);
+    xsdk_gpu_blend_state(&opaque, &reset);
+    xsdk_gpu_set_blend(&blend);
+    current_view = &layer_view;
+    draw_prepared_image();
+    current_view = &main_view;
+    xsdk_gpu_set_blend(&opaque);
     return true;
 }

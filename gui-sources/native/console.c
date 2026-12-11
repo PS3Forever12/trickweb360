@@ -2984,12 +2984,19 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                       g_display.page_width ? g_display.page_width : width,
                                       g_display.page_height ? g_display.page_height : height};
             pthread_mutex_lock(&image_mutex);
-#ifdef XB360_VIDEO_GPU_YUV
-            page_first = present_video ? draw_video_yuv(&nav->image, width, height, rect)
-                                       : browser_image_draw_rect(&nav->image, width, height, rect);
-#else
-            page_first = browser_image_draw_rect(&nav->image, width, height, rect);
+#ifdef XB360_LAYOUT_HTMLAYOUT
+            const struct browser_image *base, *overlay;
+            if (nav->layout && browser_layout_composite_layers(nav->layout, &base, &overlay))
+                page_first = browser_image_composite(base, overlay, width, height, rect);
 #endif
+            if (!page_first) {
+#ifdef XB360_VIDEO_GPU_YUV
+                page_first = present_video ? draw_video_yuv(&nav->image, width, height, rect)
+                                           : browser_image_draw_rect(&nav->image, width, height, rect);
+#else
+                page_first = browser_image_draw_rect(&nav->image, width, height, rect);
+#endif
+            }
             pthread_mutex_unlock(&image_mutex);
 #ifdef XB360_VIDEO
             if (page_first && present_video) {

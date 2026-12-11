@@ -410,6 +410,12 @@ struct engine {
     int scroll = 0;
     int content_height = 0;
     uint32_t *canvas = nullptr;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+    std::vector<uint32_t> composite_base, composite_overlay;
+    browser_image base_image{}, overlay_image{};
+    size_t overlay_begin = 0;
+    bool overlay_dirty = true;
+#endif
 
     unsigned stylesheets = 0, css_skipped = 0, css_logged = 0;
     size_t css_bytes = 0;
@@ -1422,7 +1428,8 @@ struct engine {
         unsigned r = (((dst >> 16) & 255) * b + ((src >> 16) & 255) * a) / 255;
         unsigned g = (((dst >> 8) & 255) * b + ((src >> 8) & 255) * a) / 255;
         unsigned bl = ((dst & 255) * b + (src & 255) * a) / 255;
-        return 0xff000000u | (r << 16) | (g << 8) | bl;
+        unsigned alpha = a + ((dst >> 24) * b) / 255;
+        return (alpha << 24) | (r << 16) | (g << 8) | bl;
     }
 
     void fill_rect(int x, int y, int w, int h, uint32_t color)
@@ -1617,14 +1624,10 @@ struct engine {
         }
     }
 
-    void paint()
+    void paint_range(size_t begin, size_t end)
     {
-        if (!canvas)
-            return;
-        std::fill(canvas, canvas + static_cast<size_t>(canvas_width) * canvas_height, canvas_background);
-        items_drawn = 0;
-        items_culled = 0;
-        for (const paint_item &item : items) {
+        for (size_t i = begin; i < end; ++i) {
+            const paint_item &item = items[i];
             /* position:fixed живёт во вьюпорте и скроллом не сдвигается */
             const int off = item.fixed ? 0 : scroll;
             int sx = static_cast<int>(item.x);
@@ -1650,6 +1653,72 @@ struct engine {
             }
             ++items_drawn;
         }
+    }
+
+#ifdef XB360_LAYOUT_HTMLAYOUT
+    void init_composite_layers()
+    {
+        // Only a contiguous topmost suffix may be separated without
+        // changing the order of overlapping fixed and scrolling items.
+        overlay_begin = items.size();
+        while (overlay_begin && items[overlay_begin - 1].fixed)
+            --overlay_begin;
+        const size_t pixels = static_cast<size_t>(canvas_width) * canvas_height;
+        constexpr size_t layer_budget = 8 * 1024 * 1024;
+        if (overlay_begin == items.size() || pixels > layer_budget / (2 * sizeof(uint32_t)))
+            return;
+        try {
+            composite_base.resize(pixels);
+            composite_overlay.resize(pixels);
+        } catch (...) {
+            std::vector<uint32_t>().swap(composite_base);
+            std::vector<uint32_t>().swap(composite_overlay);
+            return;
+        }
+        base_image.pixels = composite_base.data();
+        overlay_image.pixels = composite_overlay.data();
+        base_image.width = overlay_image.width = canvas_width;
+        base_image.height = overlay_image.height = canvas_height;
+        browser_image_new_generation(&base_image);
+        browser_image_new_generation(&overlay_image);
+        log("layout: Xenos layers base+fixed pixels=%zu", pixels);
+    }
+#endif
+
+    void paint()
+    {
+        if (!canvas)
+            return;
+        const size_t pixels = static_cast<size_t>(canvas_width) * canvas_height;
+        items_drawn = 0;
+        items_culled = 0;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+        if (base_image.pixels) {
+            if (overlay_dirty) {
+                uint32_t *output = canvas;
+                canvas = composite_overlay.data();
+                std::fill(composite_overlay.begin(), composite_overlay.end(), 0u);
+                try {
+                    paint_range(overlay_begin, items.size());
+                } catch (...) {
+                    canvas = output;
+                    throw;
+                }
+                canvas = output;
+                overlay_dirty = false;
+            }
+            std::fill(canvas, canvas + pixels, canvas_background);
+            paint_range(0, overlay_begin);
+            std::copy(canvas, canvas + pixels, composite_base.begin());
+            ++base_image.revision;
+            // Keep the CPU image byte-for-byte equivalent on allocation/fence
+            // failure. The presentation path normally consumes the two layers.
+            paint_range(overlay_begin, items.size());
+            return;
+        }
+#endif
+        std::fill(canvas, canvas + pixels, canvas_background);
+        paint_range(0, items.size());
     }
 
     unsigned sequence = 0;
@@ -1789,6 +1858,9 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         e->collect(hl_document_get_root(e->doc), root_clip, 0, 0, 0.0f, 0.0f, initial, false, false);
         e->apply_fit_scale();               /* сжатие под ширину экрана до сортировки и растера */
         e->sort_items();
+#ifdef XB360_LAYOUT_HTMLAYOUT
+        e->init_composite_layers();
+#endif
         log("layout: list items=%zu height=%d ms=%u", e->items.size(), e->content_height, ms_since(list_started));
         log("layout: text runs=%u pushed=%u no-text=%u empty=%u no-width=%u clip-empty=%u hidden=%u nobox=%u display-none=%u",
             e->stat_runs, e->stat_run_pushed, e->stat_run_no_text, e->stat_run_empty, e->stat_run_no_width,
@@ -1999,6 +2071,20 @@ extern "C" void browser_layout_close(struct browser_layout *layout)
     }
     delete e;
 }
+
+#ifdef XB360_LAYOUT_HTMLAYOUT
+extern "C" bool browser_layout_composite_layers(const struct browser_layout *layout,
+                                                const struct browser_image **base,
+                                                const struct browser_image **overlay)
+{
+    const auto *e = reinterpret_cast<const engine *>(layout);
+    if (!e || !base || !overlay || !e->base_image.pixels || e->overlay_dirty)
+        return false;
+    *base = &e->base_image;
+    *overlay = &e->overlay_image;
+    return true;
+}
+#endif
 
 extern "C" bool browser_layout_scroll(struct browser_layout *layout, int delta, struct browser_image *image)
 {
