@@ -619,7 +619,8 @@ static CURLcode configure_web_request(CURL *curl, const struct web_request *requ
 
 static CURLcode fetch_request(const char *url, const char *ca_file, const char *referer,
                               enum request_kind kind, const struct web_request *request,
-                              struct page *page, char *error, size_t error_size, atomic_size_t *downloaded)
+                              struct page *page, char *error, size_t error_size, atomic_size_t *downloaded,
+                              char *redirect, size_t redirect_capacity, long remaining_ms)
 {
     *page = (struct page){0};
     CURL *curl = curl_easy_init();
@@ -673,6 +674,11 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
         status = curl_easy_setopt(curl, CURLOPT_REFERER, referer);
     if (status != CURLE_OK)
         goto finish;
+    if (remaining_ms > 0) {
+        status = curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms);
+        if (status != CURLE_OK)
+            goto finish;
+    }
     status = curl_easy_perform(curl);
     if (status == CURLE_OK && cross_origin) {
         const bool include = request->credentials == WEB_CREDENTIALS_INCLUDE;
@@ -712,6 +718,17 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
         status = curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective);
         if (effective && strlen(effective) < sizeof(page->effective_url))
             strcpy(page->effective_url, effective);
+    }
+
+    if (status == CURLE_OK && redirect) {
+        char *location = NULL;
+        status = curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &location);
+        if (status == CURLE_OK && location) {
+            if (strlen(location) >= redirect_capacity)
+                status = CURLE_URL_MALFORMAT;
+            else
+                strcpy(redirect, location);
+        }
     }
 
     if (status == CURLE_OK && request && request->script_origin) {
@@ -759,7 +776,7 @@ finish:
 static CURLcode fetch(const char *url, const char *ca_file, const char *referer, enum request_kind kind,
                       struct page *page, char *error, size_t error_size, atomic_size_t *downloaded)
 {
-    return fetch_request(url, ca_file, referer, kind, NULL, page, error, error_size, downloaded);
+    return fetch_request(url, ca_file, referer, kind, NULL, page, error, error_size, downloaded, NULL, 0, 0);
 }
 
 int transport_web_request(const char *url, const char *ca_file,
@@ -803,8 +820,63 @@ int transport_web_request(const char *url, const char *ca_file,
         }
         remaining -= name_size + field->size;
     }
-    return fetch_request(url, ca_file, NULL, REQUEST_PAGE, request,
-                         page, error, error_size, NULL) != CURLE_OK;
+    if (!request->script_origin)
+        return fetch_request(url, ca_file, NULL, REQUEST_PAGE, request,
+                             page, error, error_size, NULL, NULL, 0, 0) != CURLE_OK;
+
+    char target[512];
+    if (strlen(url) >= sizeof(target)) {
+        snprintf(error, error_size, "Request URL too long");
+        return 1;
+    }
+    strcpy(target, url);
+    struct web_request current = *request;
+    char headers_without_body[4097] = {0};
+    const unsigned long long started = gate_now_ms();
+    for (unsigned hop = 0; hop <= 8; ++hop) {
+        unsigned long long elapsed = gate_now_ms() - started;
+        if (elapsed >= 30000 || (current.cancel && atomic_load(current.cancel))) {
+            snprintf(error, error_size, "Request timed out or canceled");
+            return 1;
+        }
+        char redirect[sizeof(target)] = {0};
+        if (fetch_request(target, ca_file, NULL, REQUEST_PAGE, &current, page, error,
+                          error_size, NULL, redirect, sizeof(redirect), (long)(30000 - elapsed)) != CURLE_OK)
+            return 1;
+        const long status = page->status;
+        if (!redirect[0] || (status != 301 && status != 302 && status != 303 && status != 307 && status != 308))
+            return 0;
+        free_page(page);
+        // Keep the entire chain within its first origin. This avoids
+        // forwarding authorization, cookies, or a preserved POST to another host.
+        if (hop == 8 || !same_origin(target, redirect)) {
+            snprintf(error, error_size, "Redirect crossed origin or exceeded hop limit");
+            return 1;
+        }
+        if (current.method != WEB_REQUEST_GET && (status == 301 || status == 302 || status == 303)) {
+            current.method = WEB_REQUEST_GET;
+            current.body = NULL;
+            current.body_size = 0;
+            current.fields = NULL;
+            current.field_count = 0;
+            // Keep unrelated headers, but remove headers describing the discarded body.
+            size_t used = 0;
+            for (const char *line = current.headers; line && *line;) {
+                size_t n = strcspn(line, "\n");
+                if (!(n >= 8 && !strncasecmp(line, "content-", 8))) {
+                    memcpy(headers_without_body + used, line, n);
+                    used += n;
+                    if (line[n] == '\n')
+                        headers_without_body[used++] = '\n';
+                }
+                line += n + (line[n] == '\n');
+            }
+            headers_without_body[used] = 0;
+            current.headers = headers_without_body;
+        }
+        strcpy(target, redirect);
+    }
+    return 1;
 }
 
 int fetch_page(const char *url, const char *ca_file, struct page *page, char *error, size_t error_size)
