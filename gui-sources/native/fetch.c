@@ -14,6 +14,7 @@ struct request {
     size_t body_size;
     bool post, done, abandoned, failed;
     atomic_bool canceled;
+    enum web_request_credentials credentials;
     struct page page;
 };
 
@@ -66,7 +67,7 @@ static void *network_loop(void *unused)
             struct web_request request = {
                 .method = job->post ? WEB_REQUEST_POST_URLENCODED : WEB_REQUEST_GET,
                 .script_origin = job->document, .body = job->body, .body_size = job->body_size,
-                .headers = job->headers, .cancel = &job->canceled
+                .headers = job->headers, .cancel = &job->canceled, .credentials = job->credentials
             };
             job->failed = transport_web_request(job->url, job->ca_file, &request,
                                                 &job->page, error, sizeof(error)) != 0;
@@ -128,6 +129,27 @@ void script_fetch_shutdown(void)
     pthread_mutex_unlock(&lock);
 }
 
+static void abort_slot(JSContext *ctx, struct slot *slot)
+{
+    struct request *job = slot->job;
+    slot->job = NULL;
+    abandon(job);
+    JSValue error = JS_NewError(ctx);
+    if (!JS_IsException(error)) {
+        JS_SetPropertyStr(ctx, error, "name", JS_NewString(ctx, "AbortError"));
+        JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Request aborted"));
+    } else {
+        error = JS_GetException(ctx);
+    }
+    JSValue result = JS_Call(ctx, slot->callbacks[1], JS_UNDEFINED, 1, &error);
+    if (JS_IsException(result))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, error);
+    JS_FreeValue(ctx, slot->callbacks[0]);
+    JS_FreeValue(ctx, slot->callbacks[1]);
+}
+
 static JSValue cancel_request(JSContext *ctx, JSValueConst self, int argc,
                               JSValueConst *argv, int magic, JSValue *data)
 {
@@ -140,23 +162,7 @@ static JSValue cancel_request(JSContext *ctx, JSValueConst self, int argc,
         struct slot *slot = &state->slots[i];
         if (!slot->job || slot->ticket != ticket)
             continue;
-        struct request *job = slot->job;
-        slot->job = NULL;
-        abandon(job);
-        JSValue error = JS_NewError(ctx);
-        if (!JS_IsException(error)) {
-            JS_SetPropertyStr(ctx, error, "name", JS_NewString(ctx, "AbortError"));
-            JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Request aborted"));
-        } else {
-            error = JS_GetException(ctx);
-        }
-        JSValue result = JS_Call(ctx, slot->callbacks[1], JS_UNDEFINED, 1, &error);
-        if (JS_IsException(result))
-            JS_FreeValue(ctx, JS_GetException(ctx));
-        JS_FreeValue(ctx, result);
-        JS_FreeValue(ctx, error);
-        JS_FreeValue(ctx, slot->callbacks[0]);
-        JS_FreeValue(ctx, slot->callbacks[1]);
+        abort_slot(ctx, slot);
         break;
     }
     return JS_UNDEFINED;
@@ -228,6 +234,15 @@ static JSValue start_request(JSContext *ctx, JSValueConst self, int argc,
             destroy_request(job);
             return JS_ThrowTypeError(ctx, "Invalid request headers");
         }
+    }
+    if (argc > 4) {
+        int32_t credentials;
+        if (JS_ToInt32(ctx, &credentials, argv[4]) < 0 ||
+            credentials < WEB_CREDENTIALS_SAME_ORIGIN || credentials > WEB_CREDENTIALS_INCLUDE) {
+            destroy_request(job);
+            return JS_ThrowTypeError(ctx, "Invalid credentials mode");
+        }
+        job->credentials = credentials;
     }
     strcpy(job->document, state->document);
     if (state->ca_file && !(job->ca_file = strdup(state->ca_file))) {
@@ -336,9 +351,9 @@ void script_fetch_close(struct script_fetch *state)
         struct slot *slot = &state->slots[i];
         if (!slot->job)
             continue;
-        abandon(slot->job);
-        JS_FreeValue(state->ctx, slot->callbacks[0]);
-        JS_FreeValue(state->ctx, slot->callbacks[1]);
+        // A retiring document never runs callbacks again. Settle the
+        // promises and detach the jobs before destroying its runtime.
+        abort_slot(state->ctx, slot);
     }
     free(state->document);
     free(state->ca_file);
@@ -384,11 +399,18 @@ struct script_fetch *script_fetch_open(JSContext *ctx, const char *document, con
     JS_SetOpaque(holder, state);
     JSValue start = JS_NewCFunctionData(ctx, start_request, 3, (int)class_id, 1, &holder);
     JSValue global = JS_GetGlobalObject(ctx);
-    const int installed = JS_SetPropertyStr(ctx, global, "__startFetch", start);
-    const int parser = JS_SetPropertyStr(ctx, global, "__fetchParseJSON", JS_NewCFunction(ctx, parse_json, "__fetchParseJSON", 1));
+    const int parser = JS_SetPropertyStr(ctx, global, "__fetchParseJSON",
+                                         JS_NewCFunction(ctx, parse_json, "__fetchParseJSON", 1));
+    int installed = -1;
+    if (parser >= 0)
+        installed = JS_SetPropertyStr(ctx, global, "__startFetch", start);
+    else
+        JS_FreeValue(ctx, start);
+    if (installed < 0)
+        JS_SetOpaque(holder, NULL);
     JS_FreeValue(ctx, global);
     JS_FreeValue(ctx, holder);
-    if (installed < 0 || parser < 0)
+    if (installed < 0)
         goto fail;
     return state;
 

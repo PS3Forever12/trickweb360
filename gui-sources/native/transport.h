@@ -35,8 +35,11 @@ struct web_form_field {
     size_t size;
 };
 
+enum web_request_credentials { WEB_CREDENTIALS_SAME_ORIGIN, WEB_CREDENTIALS_OMIT, WEB_CREDENTIALS_INCLUDE };
+
 struct web_request {
     enum web_request_method method;
+    enum web_request_credentials credentials;
     const char *script_origin;
     const atomic_bool *cancel;
     const char *headers; /* LF-separated validated field lines */

@@ -50,14 +50,17 @@
     "  const watch=signal==null?null:observers.get(signal);" \
     "  if(signal!=null&&!watch)throw new TypeError('Invalid AbortSignal');" \
     "  if(watch&&watch.aborted)throw abortError();" \
-    "  let pending,cancel;try{pending=start(address,method,body);cancel=()=>pending.cancel();" \
+    "  const mode=options.credentials===undefined?'same-origin':String(options.credentials);" \
+    "  const credentials=mode==='same-origin'?0:mode==='omit'?1:mode==='include'?2:-1;" \
+    "  if(credentials<0)throw new TypeError('Invalid credentials mode');" \
+    "  let pending,cancel;try{pending=start(address,method,body,undefined,credentials);cancel=()=>pending.cancel();" \
     "    if(watch)watch.listeners.add(cancel);return new Response(await pending);}" \
     "  catch(e){if(e&&e.name==='AbortError')throw e;throw new TypeError(String(e));}" \
     "  finally{if(watch&&cancel)watch.listeners.delete(cancel);}" \
     "};" \
     "class XMLHttpRequest{" \
     "  #method;#url;#headers;#pending;#version=0;#sent=false;" \
-    "  readyState=0;status=0;responseText='';onload=null;onerror=null;onabort=null;onreadystatechange=null;" \
+    "  readyState=0;status=0;responseText='';withCredentials=false;onload=null;onerror=null;onabort=null;onreadystatechange=null;" \
     "  #event(type){const fn=this['on'+type];if(typeof fn==='function'){" \
     "    try{fn.call(this,{type,target:this,currentTarget:this});}catch(e){console.error(e);}}}" \
     "  #change(state){this.readyState=state;this.#event('readystatechange');}" \
@@ -77,7 +80,7 @@
     "    const headers=Array.from(this.#headers,([key,value])=>key+': '+value).join('\\n');" \
     "    const fail=()=>{if(version!==this.#version)return;this.#pending=null;this.status=0;this.responseText='';this.#change(4);" \
     "      if(version===this.#version)this.#event('error');};" \
-    "    let pending;try{pending=start(this.#url,this.#method,this.#method==='GET'||body==null?null:String(body),headers);}" \
+    "    let pending;try{pending=start(this.#url,this.#method,this.#method==='GET'||body==null?null:String(body),headers,this.withCredentials?2:0);}" \
     "    catch(e){Promise.reject(e).catch(fail);return;}" \
     "    this.#pending=pending;pending.then(data=>{if(version!==this.#version)return;this.#pending=null;this.status=data.status;this.#change(2);" \
     "      if(version!==this.#version)return;this.responseText=data.body;this.#change(3);" \

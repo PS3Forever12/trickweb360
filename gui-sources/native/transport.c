@@ -473,6 +473,54 @@ fail:
 
 static bool same_origin(const char *document, const char *resource);
 
+static bool serialize_origin(const char *url, char *out, size_t capacity)
+{
+    CURLU *handle = curl_url();
+    char *scheme = NULL, *host = NULL, *port = NULL;
+    bool ok = handle && curl_url_set(handle, CURLUPART_URL, url, CURLU_DISALLOW_USER) == CURLUE_OK &&
+              curl_url_get(handle, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+              curl_url_get(handle, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+              (!strcasecmp(scheme, "http") || !strcasecmp(scheme, "https"));
+    if (ok) {
+        CURLUcode result = curl_url_get(handle, CURLUPART_PORT, &port, CURLU_NO_DEFAULT_PORT);
+        ok = result == CURLUE_OK || result == CURLUE_NO_PORT;
+    }
+    if (ok) {
+        int n = snprintf(out, capacity, "%s://%s%s%s", scheme, host, port ? ":" : "", port ? port : "");
+        ok = n > 0 && (size_t)n < capacity;
+        if (ok)
+            for (char *p = out; *p; ++p)
+                *p = (char)tolower((unsigned char)*p);
+    }
+    curl_free(scheme);
+    curl_free(host);
+    curl_free(port);
+    if (handle)
+        curl_url_cleanup(handle);
+    return ok;
+}
+
+static bool cors_header_equals(CURL *curl, const char *name, const char *value)
+{
+    struct curl_header *header = NULL;
+    if (curl_easy_header(curl, name, 0, CURLH_HEADER, -1, &header) != CURLHE_OK ||
+        header->amount != 1)
+        return false;
+    return !strcmp(header->value, value);
+}
+
+static bool cors_response_header(const char *name)
+{
+    static const char *const exposed[] = {
+        "Cache-Control", "Content-Language", "Content-Length", "Content-Type",
+        "Expires", "Last-Modified", "Pragma"
+    };
+    for (size_t i = 0; i < sizeof(exposed) / sizeof(*exposed); ++i)
+        if (!strcasecmp(name, exposed[i]))
+            return true;
+    return false;
+}
+
 static bool script_header_allowed(const char *name, size_t length)
 {
     static const char *const forbidden[] = {
@@ -582,6 +630,9 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
 
     char details[CURL_ERROR_SIZE] = {0};
     CURLcode status;
+    const bool cross_origin = request && request->script_origin &&
+                              !same_origin(request->script_origin, url);
+    char origin[512] = {0};
     bool resource = kind >= REQUEST_RESOURCE;
     struct response_body response = {.page = page,
         /* Один CSS современного сайта легко весит больше 256 КБ (Vite/webpack-бандлы),
@@ -599,11 +650,40 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
         if (status == CURLE_OK)
             status = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     }
+    if (status == CURLE_OK && request && request->script_origin &&
+        (request->credentials == WEB_CREDENTIALS_OMIT ||
+         (cross_origin && request->credentials != WEB_CREDENTIALS_INCLUDE)))
+        status = curl_easy_setopt(curl, CURLOPT_SHARE, NULL);
+    if (status == CURLE_OK && cross_origin) {
+        char line[sizeof(origin) + 10];
+        if (!serialize_origin(request->script_origin, origin, sizeof(origin))) {
+            status = CURLE_BAD_FUNCTION_ARGUMENT;
+        } else {
+            snprintf(line, sizeof(line), "Origin: %s", origin);
+            struct curl_slist *added = curl_slist_append(headers, line);
+            if (!added)
+                status = CURLE_OUT_OF_MEMORY;
+            else {
+                headers = added;
+                status = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+            }
+        }
+    }
     if (status == CURLE_OK && referer && referer[0])
         status = curl_easy_setopt(curl, CURLOPT_REFERER, referer);
     if (status != CURLE_OK)
         goto finish;
     status = curl_easy_perform(curl);
+    if (status == CURLE_OK && cross_origin) {
+        const bool include = request->credentials == WEB_CREDENTIALS_INCLUDE;
+        if (!(cors_header_equals(curl, "Access-Control-Allow-Origin", origin) ||
+              (!include && cors_header_equals(curl, "Access-Control-Allow-Origin", "*"))) ||
+            (include && !cors_header_equals(curl, "Access-Control-Allow-Credentials", "true"))) {
+            status = CURLE_REMOTE_ACCESS_DENIED;
+            response.failure = "CORS denied the response";
+        }
+    }
+
     if (status == CURLE_OK && page->video_file &&
         (fflush(page->video_file) != 0 || fseek(page->video_file, 0, SEEK_SET) != 0)) {
         status = CURLE_WRITE_ERROR;
@@ -643,7 +723,8 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
             size_t used = 0;
             struct curl_header *header = NULL;
             while ((header = curl_easy_nextheader(curl, CURLH_HEADER, -1, header))) {
-                if (!strcasecmp(header->name, "Set-Cookie") || !strcasecmp(header->name, "Set-Cookie2"))
+                if ((cross_origin && !cors_response_header(header->name)) ||
+                    !strcasecmp(header->name, "Set-Cookie") || !strcasecmp(header->name, "Set-Cookie2"))
                     continue;
                 size_t name = strlen(header->name), value = strlen(header->value);
                 if (name + value + 3 >= HEADERS_LIMIT - used)
@@ -694,9 +775,21 @@ int transport_web_request(const char *url, const char *ca_file,
         (request->method != WEB_REQUEST_POST_MULTIPART && request->field_count) ||
         request->field_count > FIELD_LIMIT || (request->field_count && !request->fields) ||
         (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8)) ||
-        !same_origin(request->script_origin ? request->script_origin : url, url)) {
+        !same_origin(url, url) || request->credentials < WEB_CREDENTIALS_SAME_ORIGIN ||
+        request->credentials > WEB_CREDENTIALS_INCLUDE) {
         snprintf(error, error_size, "Invalid web request or origin");
         return 1;
+    }
+    if (request->script_origin) {
+        char origin[512];
+        if (!serialize_origin(request->script_origin, origin, sizeof(origin)) ||
+            (!strncmp(origin, "https://", 8) && strncasecmp(url, "https://", 8)) ||
+            (!same_origin(request->script_origin, url) &&
+             ((request->headers && request->headers[0]) ||
+              request->method == WEB_REQUEST_POST_MULTIPART))) {
+            snprintf(error, error_size, "Unsupported cross-origin request");
+            return 1;
+        }
     }
     size_t remaining = BODY_LIMIT;
     for (size_t i = 0; i < request->field_count; ++i) {
