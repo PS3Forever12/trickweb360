@@ -6,20 +6,56 @@
     "((start,parseJSON)=>{" \
     "if(typeof start!=='function')return;" \
     "delete globalThis.__startFetch;delete globalThis.__fetchParseJSON;" \
+    "const responseHeaders=Symbol();" \
+    "const headerName=name=>{" \
+    "  name=String(name);" \
+    "  if(!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(name))throw new TypeError('Invalid header name');" \
+    "  return name.toLowerCase();" \
+    "};" \
     "class Headers{" \
-    "  #map=new Map();" \
-    "  constructor(raw){for(const line of raw.split('\\n')){" \
-    "    const i=line.indexOf(':');if(i<=0)continue;const key=line.slice(0,i).toLowerCase();" \
-    "    const value=line.slice(i+1).trim();this.#map.set(key,this.#map.has(key)?this.#map.get(key)+', '+value:value);}}" \
-    "  get(name){return this.#map.get(String(name).toLowerCase())??null;}" \
-    "  has(name){return this.#map.has(String(name).toLowerCase());}" \
+    "  #map=new Map();#immutable=false;" \
+    "  constructor(init={},guard){" \
+    "    if(guard===responseHeaders){" \
+    "      for(const line of init.split('\\n')){" \
+    "        const i=line.indexOf(':');if(i>0)this.append(line.slice(0,i),line.slice(i+1));" \
+    "      }" \
+    "      this.#immutable=true;" \
+    "    }else if(init!==null&&typeof init==='object'){" \
+    "      if(typeof init[Symbol.iterator]==='function'){" \
+    "        for(const entry of init){" \
+    "          if(entry===null||typeof entry!=='object'||typeof entry[Symbol.iterator]!=='function')" \
+    "            throw new TypeError('Expected header pair');" \
+    "          const pair=Array.from(entry);" \
+    "          if(pair.length!==2)throw new TypeError('Expected header pair');" \
+    "          this.append(pair[0],pair[1]);" \
+    "        }" \
+    "      }else for(const key of Object.keys(init))this.append(key,init[key]);" \
+    "    }else throw new TypeError('Invalid headers');" \
+    "  }" \
+    "  #write(name,value,append){" \
+    "    if(this.#immutable)throw new TypeError('Immutable headers');" \
+    "    name=headerName(name);value=String(value).replace(/^[\\t ]+|[\\t ]+$/g,'');" \
+    "    if(/[\\x00-\\x08\\x0a-\\x1f\\x7f]/.test(value))throw new TypeError('Invalid header value');" \
+    "    this.#map.set(name,append&&this.#map.has(name)?this.#map.get(name)+', '+value:value);" \
+    "  }" \
+    "  append(name,value){this.#write(name,value,true);}" \
+    "  set(name,value){this.#write(name,value,false);}" \
+    "  delete(name){if(this.#immutable)throw new TypeError('Immutable headers');this.#map.delete(headerName(name));}" \
+    "  get(name){return this.#map.get(headerName(name))??null;}" \
+    "  has(name){return this.#map.has(headerName(name));}" \
+    "  entries(){return this.#map.entries();}" \
+    "  keys(){return this.#map.keys();}" \
+    "  values(){return this.#map.values();}" \
+    "  [Symbol.iterator](){return this.entries();}" \
     "  forEach(fn,thisArg){this.#map.forEach((value,key)=>fn.call(thisArg,value,key,this));}" \
     "}" \
+    "globalThis.Headers=Headers;" \
+    "const encodeHeaders=headers=>Array.from(headers,([key,value])=>key+': '+value).join('\\n');" \
     "class Response{" \
     "  #body;#bytes;#type;#used=false;" \
     "  constructor(data){this.status=data.status;this.ok=data.status>=200&&data.status<300;" \
     "    this.url=data.url;this.#body=data.body;this.#bytes=data.bytes;this.#type=data.type;" \
-    "    this.headers=new Headers(data.headers);}" \
+    "    this.headers=new Headers(data.headers,responseHeaders);}" \
     "  get bodyUsed(){return this.#used;}" \
     "  #consume(){if(this.#used)throw new TypeError('Body already read');this.#used=true;}" \
     "  async text(){this.#consume();return this.#body;}" \
@@ -53,7 +89,7 @@
     "  const mode=options.credentials===undefined?'same-origin':String(options.credentials);" \
     "  const credentials=mode==='same-origin'?0:mode==='omit'?1:mode==='include'?2:-1;" \
     "  if(credentials<0)throw new TypeError('Invalid credentials mode');" \
-    "  let pending,cancel;try{pending=start(address,method,body,undefined,credentials);cancel=()=>pending.cancel();" \
+    "  let pending,cancel;try{pending=start(address,method,body,encodeHeaders(new Headers(options.headers)),credentials);cancel=()=>pending.cancel();" \
     "    if(watch)watch.listeners.add(cancel);return new Response(await pending);}" \
     "  catch(e){if(e&&e.name==='AbortError')throw e;throw new TypeError(String(e));}" \
     "  finally{if(watch&&cancel)watch.listeners.delete(cancel);}" \
@@ -77,7 +113,7 @@
     "    if(version===this.#version){this.#event('abort');if(version===this.#version)this.readyState=0;}}" \
     "  send(body=null){if(this.readyState!==1||this.#sent)throw new Error('InvalidStateError');" \
     "    this.#sent=true;const version=this.#version;" \
-    "    const headers=Array.from(this.#headers,([key,value])=>key+': '+value).join('\\n');" \
+    "    const headers=encodeHeaders(this.#headers);" \
     "    const fail=()=>{if(version!==this.#version)return;this.#pending=null;this.status=0;this.responseText='';this.#change(4);" \
     "      if(version===this.#version)this.#event('error');};" \
     "    let pending;try{pending=start(this.#url,this.#method,this.#method==='GET'||body==null?null:String(body),headers,this.withCredentials?2:0);}" \
