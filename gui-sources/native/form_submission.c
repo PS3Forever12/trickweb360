@@ -138,6 +138,12 @@ static bool enabled_option(lxb_dom_node_t *node)
            !(tag(node->parent, LXB_TAG_OPTGROUP) && has_attr(node->parent, "disabled"));
 }
 
+static bool select_lists_options(lxb_dom_node_t *select)
+{
+    const char *size = attr(select, "size");
+    return has_attr(select, "multiple") || (size && strtol(size, NULL, 10) > 1);
+}
+
 lxb_dom_node_t *form_selected_option(lxb_dom_node_t *select)
 {
     if (!tag(select, LXB_TAG_SELECT))
@@ -151,7 +157,7 @@ lxb_dom_node_t *form_selected_option(lxb_dom_node_t *select)
         if (!first && enabled_option(node))
             first = node;
     }
-    return selected ? selected : has_attr(select, "multiple") ? NULL : first;
+    return selected || select_lists_options(select) ? selected : first;
 }
 
 static bool set_boolean(lxb_dom_node_t *node, const char *name, bool value)
@@ -243,6 +249,92 @@ lxb_dom_node_t *form_submitter_owner(lxb_dom_node_t *submitter)
     while (root->parent)
         root = root->parent;
     return form_owner(submitter, root);
+}
+
+static bool radio_is_missing(lxb_dom_node_t *radio, lxb_dom_node_t *form, lxb_dom_node_t *root)
+{
+    if (has_attr(radio, "checked"))
+        return false;
+    const char *name = attr(radio, "name");
+    if (!name || !*name)
+        return true;
+    for (lxb_dom_node_t *node = root; node; node = next_in(node, root)) {
+        if (!tag(node, LXB_TAG_INPUT) || !has_attr(node, "checked") || !same(attr(node, "type"), "radio"))
+            continue;
+        const char *other = attr(node, "name");
+        if (other && !strcmp(name, other) && form_owner(node, root) == form)
+            return false;
+    }
+    return true;
+}
+
+static bool text_is_empty(lxb_dom_node_t *node, bool ignore_whitespace)
+{
+    size_t length = 0;
+    lxb_char_t *text = lxb_dom_node_text_content(node, &length);
+    bool empty = !length;
+    if (text) {
+        if (ignore_whitespace)
+            empty = strspn((const char *)text, " \t\n\r\f") == length;
+        lxb_dom_document_destroy_text(node->owner_document, text);
+    }
+    return empty;
+}
+
+static bool select_is_missing(lxb_dom_node_t *select)
+{
+    lxb_dom_node_t *option = form_selected_option(select);
+    if (!option)
+        return true;
+    if (select_lists_options(select))
+        return false;
+    /* Only the first option can be the placeholder, and it must be a direct child. */
+    lxb_dom_node_t *first = select->first_child;
+    while (first && !tag(first, LXB_TAG_OPTION))
+        first = next_in(first, select);
+    if (option != first || option->parent != select)
+        return false;
+    const char *value = attr(option, "value");
+    return value ? !*value : text_is_empty(option, true);
+}
+
+bool form_required_missing(lxb_dom_node_t *form, lxb_dom_node_t *submitter)
+{
+    if (!tag(form, LXB_TAG_FORM) || has_attr(form, "novalidate") || has_attr(submitter, "formnovalidate"))
+        return false;
+    lxb_dom_node_t *root = form;
+    while (root->parent)
+        root = root->parent;
+    for (lxb_dom_node_t *node = root; node; node = next_in(node, root)) {
+        if (!(tag(node, LXB_TAG_INPUT) || tag(node, LXB_TAG_TEXTAREA) || tag(node, LXB_TAG_SELECT)) ||
+            !has_attr(node, "required") || disabled(node) || form_owner(node, root) != form)
+            continue;
+        if (tag(node, LXB_TAG_SELECT)) {
+            if (select_is_missing(node))
+                return true;
+            continue;
+        }
+        switch (form_control_kind(node)) {
+        case FORM_CONTROL_RADIO:
+            if (radio_is_missing(node, form, root))
+                return true;
+            break;
+        case FORM_CONTROL_CHECKBOX:
+            if (!has_attr(node, "checked"))
+                return true;
+            break;
+        case FORM_CONTROL_TEXT:
+        case FORM_CONTROL_PASSWORD: {
+            const char *value = attr(node, "value");
+            if (tag(node, LXB_TAG_TEXTAREA) ? text_is_empty(node, false) : !value || !*value)
+                return true;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return false;
 }
 
 bool form_submission_from_button(lxb_dom_node_t *submitter, const char *document_url,

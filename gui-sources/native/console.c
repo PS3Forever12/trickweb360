@@ -152,6 +152,7 @@ struct navigation {
 #ifdef XB360_LAYOUT_HTMLAYOUT
     struct form_submission pending_form;
     char live_submitter[16];
+    bool missing_required;
 #endif
 #endif
 #ifdef XB360_VIDEO
@@ -691,10 +692,15 @@ static void *navigate(void *context)
     if (nav->live_submitter[0]) {
         bool changed;
         const bool prepared = live_markup_submit(nav->live, nav->live_submitter, nav->effective_url,
-                                                 nav->links.base_href, &nav->pending_form, &changed);
+                                                 nav->links.base_href, &nav->pending_form, &changed,
+                                                 &nav->missing_required);
         nav->live_submitter[0] = 0;
         const char prefix[] = "site:js:";
         if (!prepared || strlen(nav->pending_form.url) + sizeof(prefix) > sizeof(nav->url)) {
+            if (nav->missing_required) {
+                xsdk_log_write("input: required form control is empty");
+                goto done;
+            }
             if (changed)
                 snapshot_layout(nav, nav->effective_url, true);
             xsdk_log_write("input: live form did not navigate");
@@ -2209,6 +2215,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
 #ifdef XB360_LAYOUT
                 nav->live_event[0] = 0;
                 nav->live_form_change = false;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+                nav->missing_required = false;
+#endif
 #endif
                 site_pending = false;
                 working = false;
@@ -2219,6 +2228,13 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             if (nav->requested && pending != PREVIOUS && pending != FORWARD)
                 remember_address(&tab->history, nav->url);
             working = false;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+            if (nav->missing_required) {
+                snprintf(page_hint, sizeof(page_hint), "Fill in the required fields.");
+                page_hint_until = monotonic_ms() + 3000;
+                nav->missing_required = false;
+            }
+#endif
             if (nav->requested)
                 index_page(&scroll, nav->result, columns);
             if (media_image_pending && screen == SCREEN_BROWSER && nav->image.pixels) {
@@ -2625,6 +2641,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                             if (kind == FORM_CONTROL_SUBMIT && nav->live && control_id) {
                                 snprintf(nav->live_submitter, sizeof(nav->live_submitter), "%s", control_id);
                                 submit = true;
+                            } else if (kind == FORM_CONTROL_SUBMIT &&
+                                       form_required_missing(form_submitter_owner(control), control)) {
+                                snprintf(page_hint, sizeof(page_hint), "Fill in the required fields.");
+                                page_hint_until = monotonic_ms() + 3000;
+                                xsdk_log_write("input: required form control is empty");
                             } else if (kind == FORM_CONTROL_SUBMIT) {
                                 struct form_submission form;
                                 const char *prefix = nav->live ? "site:js:" : "site:";

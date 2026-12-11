@@ -730,12 +730,13 @@ bool live_markup_set_form_value(struct live_markup *page, const char *node_id, c
 }
 
 bool live_markup_submit(struct live_markup *page, const char *node_id, const char *document_url,
-                        const char *base_href, struct form_submission *out, bool *changed)
+                        const char *base_href, struct form_submission *out, bool *changed, bool *missing_required)
 {
     lxb_dom_node_t *submitter = live_control(page, node_id);
     lxb_dom_node_t *form = form_submitter_owner(submitter);
     *changed = false;
-    if (!form)
+    *missing_required = form_required_missing(form, submitter);
+    if (!form || *missing_required)
         return false;
     bool canceled;
     *changed = browser_script_submit(page->scripts, form, submitter, &canceled);
