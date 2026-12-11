@@ -971,7 +971,7 @@ struct engine {
     {
         const float scale = fit_scale();
         display_scale = scale;
-        content_height = 0;
+        content_height = static_cast<int>(std::min(1e7f, flow_bottom * scale));
         for (paint_item &item : items) {
             item.x *= scale;
             item.y *= scale;
@@ -982,11 +982,14 @@ struct engine {
             item.cw *= scale;
             item.ch *= scale;
             item.size *= scale;
-            if (!item.fixed && item.y + item.h > content_height)
-                content_height = static_cast<int>(item.y + item.h < 1e7f ? item.y + item.h : 1e7f);
+            const float bottom = std::min(item.y + item.h, item.cy + item.ch);
+            if (!item.fixed && bottom > content_height)
+                content_height = static_cast<int>(std::min(1e7f, bottom));
         }
         log("layout: fit scale=%.3f (user=%.3f, items=%zu)", scale, zoom, items.size());
     }
+
+    float flow_bottom = 0.0f;
 
     uint32_t canvas_background = 0xFFFFFFFFu;
 
@@ -1184,6 +1187,15 @@ struct engine {
         const float by = abs_y - pad[0] - bwd[0];
         const float bw = c.width + pad[1] + pad[3] + bwd[1] + bwd[3];
         const float bh = c.height + pad[0] + pad[2] + bwd[0] + bwd[2];
+        // An unpainted box can still extend the scrolling area.
+        if (!fixed_subtree && bh > 0.0f) {
+            float visible[4];
+            if (!clip)
+                flow_bottom = std::max(flow_bottom, by + bh);
+            else if (bw > 0.0f &&
+                     clips_intersect(bx, by, bw, bh, clip[0], clip[1], clip[2], clip[3], visible))
+                flow_bottom = std::max(flow_bottom, visible[1] + visible[3]);
+        }
 
         int next_layer = layer;
         const char *zraw = style(n, "z-index");
