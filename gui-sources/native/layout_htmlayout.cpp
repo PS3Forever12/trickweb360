@@ -988,6 +988,8 @@ struct engine {
         log("layout: fit scale=%.3f (user=%.3f, items=%zu)", scale, zoom, items.size());
     }
 
+    uint32_t canvas_background = 0xFFFFFFFFu;
+
     float display_scale = 1.0f;                 /* фактический CSS px → пиксели поверхности */
 
     /* Координаты в C API — ОТНОСИТЕЛЬНО content-начала родителя (и боксы, и текстовые
@@ -1501,7 +1503,7 @@ struct engine {
     {
         if (!canvas)
             return;
-        std::fill(canvas, canvas + static_cast<size_t>(canvas_width) * canvas_height, 0xFFFFFFFFu);
+        std::fill(canvas, canvas + static_cast<size_t>(canvas_width) * canvas_height, canvas_background);
         items_drawn = 0;
         items_culled = 0;
         for (const paint_item &item : items) {
@@ -1662,6 +1664,25 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         const float vp_h = static_cast<float>(e->canvas_height);
         hl_document_layout(e->doc, vp_w, vp_h, &metrics);
         hl_document_apply_overflow_clipping(e->doc);
+        // An opaque HTML root background paints the canvas. With a transparent
+        // root, the HTML body can supply it instead.
+        if (hl_node *root = hl_document_get_root(e->doc)) {
+            uint32_t bg = e->style_color(root, "background-color", 0);
+            if (!(bg >> 24)) {
+                for (size_t i = 0; i < hl_node_child_count(root); ++i) {
+                    hl_node *child = hl_node_child_at(root, i);
+                    auto *ref = child ? static_cast<node_ref *>(hl_node_get_userdata(child)) : nullptr;
+                    if (ref && ref->tag == "body") {
+                        const char *display = e->style(child, "display");
+                        if (!display || std::strcmp(display, "none"))
+                            bg = e->style_color(child, "background-color", 0);
+                        break;
+                    }
+                }
+            }
+            if ((bg >> 24) == 255)
+                e->canvas_background = bg;
+        }
         const unsigned layout_ms = ms_since(layout_started);
 
         const clock::time_point list_started = clock::now();
