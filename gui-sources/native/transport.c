@@ -471,8 +471,42 @@ fail:
     return status;
 }
 
-static CURLcode fetch(const char *url, const char *ca_file, const char *referer, enum request_kind kind,
-                      struct page *page, char *error, size_t error_size, atomic_size_t *downloaded)
+static bool same_origin(const char *document, const char *resource);
+
+static CURLcode configure_web_request(CURL *curl, const struct web_request *request, curl_mime **mime)
+{
+    CURLcode status = CURLE_OK;
+    if (request->script_origin)
+        status = curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    if (status != CURLE_OK || request->method == WEB_REQUEST_GET)
+        return status;
+    if (request->method == WEB_REQUEST_POST_URLENCODED) {
+        status = curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)request->body_size);
+        if (status == CURLE_OK)
+            status = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, request->body ? request->body : "");
+        return status;
+    }
+
+    *mime = curl_mime_init(curl);
+    if (!*mime)
+        return CURLE_OUT_OF_MEMORY;
+    for (size_t i = 0; i < request->field_count; ++i) {
+        const struct web_form_field *field = &request->fields[i];
+        curl_mimepart *part = curl_mime_addpart(*mime);
+        if (!part)
+            return CURLE_OUT_OF_MEMORY;
+        status = curl_mime_name(part, field->name);
+        if (status == CURLE_OK)
+            status = curl_mime_data(part, field->value ? field->value : "", field->size);
+        if (status != CURLE_OK)
+            return status;
+    }
+    return curl_easy_setopt(curl, CURLOPT_MIMEPOST, *mime);
+}
+
+static CURLcode fetch_request(const char *url, const char *ca_file, const char *referer,
+                              enum request_kind kind, const struct web_request *request,
+                              struct page *page, char *error, size_t error_size, atomic_size_t *downloaded)
 {
     *page = (struct page){0};
     CURL *curl = curl_easy_init();
@@ -488,10 +522,13 @@ static CURLcode fetch(const char *url, const char *ca_file, const char *referer,
         /* Один CSS современного сайта легко весит больше 256 КБ (Vite/webpack-бандлы),
          * а картинка-герой — больше 1 МБ.  Обрезка превращала страницу в огрызок. */
         .limit = kind == REQUEST_CSS ? 2 * 1024 * 1024 : kind == REQUEST_IMAGE ? 4 * 1024 * 1024 :
-                 resource ? 256 * 1024 : MAX_BODY,
+                 (resource || (request && request->script_origin)) ? 256 * 1024 : MAX_BODY,
         .allow_video_file = kind == REQUEST_BROWSER, .downloaded = downloaded};
     struct curl_slist *headers = NULL;
+    curl_mime *mime = NULL;
     status = configure_easy(curl, url, ca_file, kind, page, &response, details, &headers);
+    if (status == CURLE_OK && request)
+        status = configure_web_request(curl, request, &mime);
     if (status == CURLE_OK && referer && referer[0])
         status = curl_easy_setopt(curl, CURLOPT_REFERER, referer);
     if (status != CURLE_OK)
@@ -534,13 +571,53 @@ static CURLcode fetch(const char *url, const char *ca_file, const char *referer,
     }
 
 finish:
-    curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
+    curl_mime_free(mime);
+    curl_slist_free_all(headers);
     if (status != CURLE_OK) {
         snprintf(error, error_size, "curl %d: %s", (int)status, response.failure ? response.failure : (*details ? details : curl_easy_strerror(status)));
         free_page(page);
     }
     return status;
+}
+
+static CURLcode fetch(const char *url, const char *ca_file, const char *referer, enum request_kind kind,
+                      struct page *page, char *error, size_t error_size, atomic_size_t *downloaded)
+{
+    return fetch_request(url, ca_file, referer, kind, NULL, page, error, error_size, downloaded);
+}
+
+int transport_web_request(const char *url, const char *ca_file,
+                          const struct web_request *request, struct page *page,
+                          char *error, size_t error_size)
+{
+    enum { BODY_LIMIT = 256 * 1024, FIELD_LIMIT = 64 };
+    *page = (struct page){0};
+    if (!url || !request || request->method < WEB_REQUEST_GET ||
+        request->method > WEB_REQUEST_POST_MULTIPART ||
+        request->body_size > BODY_LIMIT || (request->body_size && !request->body) ||
+        (request->method != WEB_REQUEST_POST_URLENCODED && request->body_size) ||
+        (request->method != WEB_REQUEST_POST_MULTIPART && request->field_count) ||
+        request->field_count > FIELD_LIMIT || (request->field_count && !request->fields) ||
+        (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8)) ||
+        !same_origin(request->script_origin ? request->script_origin : url, url)) {
+        snprintf(error, error_size, "Invalid web request or origin");
+        return 1;
+    }
+    size_t remaining = BODY_LIMIT;
+    for (size_t i = 0; i < request->field_count; ++i) {
+        const struct web_form_field *field = &request->fields[i];
+        const size_t name_size = field->name ? strnlen(field->name, 1025) : 0;
+        if (!name_size || name_size > 1024 || strpbrk(field->name, "\r\n") ||
+            name_size > remaining || field->size > remaining - name_size ||
+            (field->size && !field->value)) {
+            snprintf(error, error_size, "Invalid multipart field");
+            return 1;
+        }
+        remaining -= name_size + field->size;
+    }
+    return fetch_request(url, ca_file, NULL, REQUEST_PAGE, request,
+                         page, error, error_size, NULL) != CURLE_OK;
 }
 
 int fetch_page(const char *url, const char *ca_file, struct page *page, char *error, size_t error_size)

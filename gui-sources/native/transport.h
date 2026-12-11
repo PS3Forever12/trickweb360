@@ -20,6 +20,32 @@ struct page {
 
 int transport_start(void);
 void transport_stop(void);
+/* A JavaScript caller must supply its document URL as script_origin.
+ * Web form navigation supplies NULL and uses one of the POST encodings. */
+enum web_request_method {
+    WEB_REQUEST_GET,
+    WEB_REQUEST_POST_URLENCODED,
+    WEB_REQUEST_POST_MULTIPART
+};
+
+struct web_form_field {
+    const char *name;
+    const char *value;
+    size_t size;
+};
+
+struct web_request {
+    enum web_request_method method;
+    const char *script_origin;
+    const char *body;
+    size_t body_size;
+    const struct web_form_field *fields;
+    size_t field_count;
+};
+
+int transport_web_request(const char *url, const char *ca_file,
+                          const struct web_request *request, struct page *page,
+                          char *error, size_t error_size);
 int fetch_page(const char *url, const char *ca_file, struct page *page, char *error, size_t error_size);
 int fetch_browser_page(char *url, size_t url_capacity, bool try_www, const char *ca_file,
                        struct page *page, char *error, size_t error_size, atomic_size_t *downloaded);
