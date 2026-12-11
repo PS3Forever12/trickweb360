@@ -255,17 +255,21 @@ static bool radio_is_missing(lxb_dom_node_t *radio, lxb_dom_node_t *form, lxb_do
 {
     if (has_attr(radio, "checked"))
         return false;
+    bool required = has_attr(radio, "required");
     const char *name = attr(radio, "name");
     if (!name || !*name)
-        return true;
+        return required;
     for (lxb_dom_node_t *node = root; node; node = next_in(node, root)) {
-        if (!tag(node, LXB_TAG_INPUT) || !has_attr(node, "checked") || !same(attr(node, "type"), "radio"))
+        if (!tag(node, LXB_TAG_INPUT) || !same(attr(node, "type"), "radio"))
             continue;
         const char *other = attr(node, "name");
-        if (other && !strcmp(name, other) && form_owner(node, root) == form)
+        if (!other || strcmp(name, other) || form_owner(node, root) != form)
+            continue;
+        if (has_attr(node, "checked"))
             return false;
+        required |= has_attr(node, "required");
     }
-    return true;
+    return required;
 }
 
 static bool text_is_empty(lxb_dom_node_t *node, bool ignore_whitespace)
@@ -298,43 +302,63 @@ static bool select_is_missing(lxb_dom_node_t *select)
     return value ? !*value : text_is_empty(option, true);
 }
 
-bool form_required_missing(lxb_dom_node_t *form, lxb_dom_node_t *submitter)
+static bool control_is_missing(lxb_dom_node_t *node, lxb_dom_node_t *form, lxb_dom_node_t *root)
 {
-    if (!tag(form, LXB_TAG_FORM) || has_attr(form, "novalidate") || has_attr(submitter, "formnovalidate"))
+    if (form_control_kind(node) == FORM_CONTROL_RADIO)
+        return radio_is_missing(node, form, root);
+    if (!has_attr(node, "required") || disabled(node))
         return false;
-    lxb_dom_node_t *root = form;
+    if (tag(node, LXB_TAG_SELECT))
+        return select_is_missing(node);
+    switch (form_control_kind(node)) {
+    case FORM_CONTROL_CHECKBOX:
+        return !has_attr(node, "checked");
+    case FORM_CONTROL_TEXT:
+    case FORM_CONTROL_PASSWORD: {
+        const char *value = attr(node, "value");
+        return tag(node, LXB_TAG_TEXTAREA) ? text_is_empty(node, false) : !value || !*value;
+    }
+    default:
+        return false;
+    }
+}
+
+bool form_visit_invalid(lxb_dom_node_t *target, form_invalid_callback callback, void *context)
+{
+    if (!target)
+        return false;
+    lxb_dom_node_t *root = target;
     while (root->parent)
         root = root->parent;
+    if (!tag(target, LXB_TAG_FORM)) {
+        if (!control_is_missing(target, form_owner(target, root), root))
+            return false;
+        if (callback)
+            callback(target, context);
+        return true;
+    }
+    bool missing = false;
     for (lxb_dom_node_t *node = root; node; node = next_in(node, root)) {
         if (!(tag(node, LXB_TAG_INPUT) || tag(node, LXB_TAG_TEXTAREA) || tag(node, LXB_TAG_SELECT)) ||
-            !has_attr(node, "required") || disabled(node) || form_owner(node, root) != form)
+            form_owner(node, root) != target || !control_is_missing(node, target, root))
             continue;
-        if (tag(node, LXB_TAG_SELECT)) {
-            if (select_is_missing(node))
-                return true;
-            continue;
-        }
-        switch (form_control_kind(node)) {
-        case FORM_CONTROL_RADIO:
-            if (radio_is_missing(node, form, root))
-                return true;
-            break;
-        case FORM_CONTROL_CHECKBOX:
-            if (!has_attr(node, "checked"))
-                return true;
-            break;
-        case FORM_CONTROL_TEXT:
-        case FORM_CONTROL_PASSWORD: {
-            const char *value = attr(node, "value");
-            if (tag(node, LXB_TAG_TEXTAREA) ? text_is_empty(node, false) : !value || !*value)
-                return true;
-            break;
-        }
-        default:
-            break;
-        }
+        if (!callback)
+            return true;
+        missing = true;
+        callback(node, context);
     }
-    return false;
+    return missing;
+}
+
+bool form_skips_validation(lxb_dom_node_t *form, lxb_dom_node_t *submitter)
+{
+    return has_attr(form, "novalidate") || has_attr(submitter, "formnovalidate");
+}
+
+bool form_required_missing(lxb_dom_node_t *form, lxb_dom_node_t *submitter)
+{
+    return tag(form, LXB_TAG_FORM) && !form_skips_validation(form, submitter) &&
+           form_visit_invalid(form, NULL, NULL);
 }
 
 bool form_submission_from_button(lxb_dom_node_t *submitter, const char *document_url,

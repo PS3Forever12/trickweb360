@@ -697,12 +697,11 @@ static void *navigate(void *context)
         nav->live_submitter[0] = 0;
         const char prefix[] = "site:js:";
         if (!prepared || strlen(nav->pending_form.url) + sizeof(prefix) > sizeof(nav->url)) {
-            if (nav->missing_required) {
-                xsdk_log_write("input: required form control is empty");
-                goto done;
-            }
             if (changed)
                 snapshot_layout(nav, nav->effective_url, true);
+            if (nav->missing_required)
+                xsdk_log_write("input: required form control is empty or unchecked");
+            nav->missing_required = false;
             xsdk_log_write("input: live form did not navigate");
             goto done;
         }
@@ -1395,6 +1394,7 @@ report:
     }
 done:
 #ifdef XB360_LAYOUT_HTMLAYOUT
+    nav->missing_required |= live_markup_take_validation_hint(nav->live);
     form_submission_free(&nav->pending_form);
 #endif
     atomic_store(&nav->done, true);

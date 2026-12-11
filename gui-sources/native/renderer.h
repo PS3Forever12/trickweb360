@@ -54,6 +54,7 @@ bool live_markup_set_form_value(struct live_markup *page, const char *node_id, c
 struct form_submission;
 bool live_markup_submit(struct live_markup *page, const char *node_id, const char *document_url,
                         const char *base_href, struct form_submission *out, bool *changed, bool *missing_required);
+bool live_markup_take_validation_hint(struct live_markup *page);
 bool live_markup_form_changed(struct live_markup *page, const char *node_id);
 bool live_markup_click(struct live_markup *page, const char *node_id);
 void live_markup_close(struct live_markup *page);

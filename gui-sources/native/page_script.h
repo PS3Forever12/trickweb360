@@ -9,7 +9,8 @@ struct script_run;
 struct script_run *browser_script_start(lxb_html_document_t *document, browser_resource_loader load, void *context, const char *address);
 bool browser_script_form_changed(struct script_run *run, const char *id);
 bool browser_script_submit(struct script_run *run, lxb_dom_node_t *form,
-                           lxb_dom_node_t *submitter, bool *canceled);
+                           lxb_dom_node_t *submitter, bool *canceled, bool *missing_required);
+bool browser_script_take_validation_hint(struct script_run *run);
 bool browser_script_click(struct script_run *run, const char *id);
 bool browser_script_timer_due(const struct script_run *run);
 bool browser_script_tick(struct script_run *run);

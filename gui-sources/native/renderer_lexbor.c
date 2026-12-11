@@ -735,12 +735,18 @@ bool live_markup_submit(struct live_markup *page, const char *node_id, const cha
     lxb_dom_node_t *submitter = live_control(page, node_id);
     lxb_dom_node_t *form = form_submitter_owner(submitter);
     *changed = false;
-    *missing_required = form_required_missing(form, submitter);
-    if (!form || *missing_required)
+    *missing_required = false;
+    if (!form)
         return false;
     bool canceled;
-    *changed = browser_script_submit(page->scripts, form, submitter, &canceled);
-    return !canceled && form_submission_prepare(form, submitter, document_url, base_href, out);
+    *changed = browser_script_submit(page->scripts, form, submitter, &canceled, missing_required);
+    return !*missing_required && !canceled &&
+           form_submission_prepare(form, submitter, document_url, base_href, out);
+}
+
+bool live_markup_take_validation_hint(struct live_markup *page)
+{
+    return page && browser_script_take_validation_hint(page->scripts);
 }
 
 bool live_markup_form_changed(struct live_markup *page, const char *node_id)

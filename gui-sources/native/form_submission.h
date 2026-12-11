@@ -17,6 +17,9 @@ enum form_control_kind { FORM_CONTROL_NONE, FORM_CONTROL_TEXT, FORM_CONTROL_PASS
                          FORM_CONTROL_CHECKBOX, FORM_CONTROL_RADIO, FORM_CONTROL_SELECT, FORM_CONTROL_OPTION };
 enum form_control_kind form_control_kind(lxb_dom_node_t *node);
 lxb_dom_node_t *form_submitter_owner(lxb_dom_node_t *submitter);
+typedef void (*form_invalid_callback)(lxb_dom_node_t *control, void *context);
+bool form_visit_invalid(lxb_dom_node_t *target, form_invalid_callback callback, void *context);
+bool form_skips_validation(lxb_dom_node_t *form, lxb_dom_node_t *submitter);
 bool form_required_missing(lxb_dom_node_t *form, lxb_dom_node_t *submitter);
 const char *form_control_node_id(lxb_dom_node_t *node);
 bool form_control_activate(lxb_dom_node_t *node);

@@ -42,6 +42,8 @@ struct script_run {
     JSValue dispatch;
     struct script_fetch *fetch;
     bool changed;
+    bool validation_hint;
+    bool validating;
     uint32_t next_timer;
     struct script_timer timers[TIMER_CAPACITY];
 };
@@ -151,8 +153,10 @@ static lxb_dom_element_t *lookup(struct script_run *run, const char *name, size_
     return match;
 }
 
+static bool validate(struct script_run *run, lxb_dom_node_t *target, bool report);
+
 enum dom_operation { DOM_EXISTS, DOM_TEXT, DOM_SET_TEXT, DOM_HIDDEN, DOM_SET_HIDDEN,
-                     DOM_CLASS, DOM_SET_CLASS, DOM_NODE_ID, DOM_STYLE, DOM_SET_STYLE , DOM_GET_ATTRIBUTE, DOM_SET_ATTRIBUTE, DOM_REMOVE_ATTRIBUTE, DOM_VALUE, DOM_SET_VALUE};
+                     DOM_CLASS, DOM_SET_CLASS, DOM_NODE_ID, DOM_STYLE, DOM_SET_STYLE , DOM_GET_ATTRIBUTE, DOM_SET_ATTRIBUTE, DOM_REMOVE_ATTRIBUTE, DOM_VALUE, DOM_SET_VALUE, DOM_VALIDATE};
 
 static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int operation)
 {
@@ -228,6 +232,8 @@ static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         const lxb_char_t *id = lxb_dom_element_get_attribute(element, (const lxb_char_t *)"data-xbw-node", 13, &length);
         return id ? JS_NewStringLen(ctx, (const char *)id, length) : JS_NULL;
     }
+    if (operation == DOM_VALIDATE)
+        return JS_NewBool(ctx, validate(run, node, argc >= 3 && JS_ToBool(ctx, argv[2])));
     if (operation == DOM_SET_VALUE) {
         const bool textarea = node->local_name == LXB_TAG_TEXTAREA;
         if (argc < 3 || (!textarea && node->local_name != LXB_TAG_INPUT))
@@ -501,7 +507,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     run->context = ctx;
     JS_SetContextOpaque(ctx, run);
     JSValue global = JS_GetGlobalObject(ctx);
-    const char *const names[] = {"__has", "__text", "__setText", "__hidden", "__setHidden", "__class", "__setClass", "__nodeId", "__style", "__setStyle", "__getAttr", "__setAttr", "__removeAttr", "__value", "__setValue"};
+    const char *const names[] = {"__has", "__text", "__setText", "__hidden", "__setHidden", "__class", "__setClass", "__nodeId", "__style", "__setStyle", "__getAttr", "__setAttr", "__removeAttr", "__value", "__setValue", "__validate"};
     for (int i = 0; i < (int)(sizeof(names) / sizeof(*names)); ++i)
         JS_SetPropertyStr(ctx, global, names[i],
                           JS_NewCFunctionMagic(ctx, dom_access, names[i], 3, JS_CFUNC_generic_magic, i));
@@ -514,7 +520,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     JS_FreeValue(ctx, global);
 
     static const char setup[] =
-        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle,getAttr,setAttr,removeAttr,value,setValue){"
+        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle,getAttr,setAttr,removeAttr,value,setValue,validate){"
         "  if(typeof console==='undefined'){"
         "    globalThis.console={log:function(){},warn:function(){},error:function(){},"
         "      info:function(){},debug:function(){},trace:function(){}};"
@@ -574,8 +580,9 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "      toggle(value,force){value=token(value);const present=this.contains(value);"
         "        const next=arguments.length>1?!!force:!present;"
         "        if(next!==present){if(next)this.add(value);else this.remove(value);}return next;}};"
-        "    const eventTypes=['click','input','change','submit'];"
+        "    const eventTypes=['click','input','change','submit','invalid'];"
         "    return {get checked(){return read('checked')!=null;},get value(){return value(key,selector);},set value(v){setValue(key,selector,String(v));},get style(){return style;},get classList(){return classList;},"
+        "      checkValidity(){return validate(key,selector,false);},reportValidity(){return validate(key,selector,true);},"
         "      getAttribute:read,setAttribute:write,removeAttribute:remove,hasAttribute:name=>read(name)!=null,"
         "      addEventListener(type,fn,options){"
         "        if(id===null||!eventTypes.includes(type)||typeof fn!=='function'||"
@@ -600,14 +607,14 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "      typeof fn==='function'&&args.length?()=>fn.apply(globalThis,args):fn,delay);}"
         "  globalThis.document={getElementById:id=>node(id,false),querySelector:key=>node(key,true),"
         "    addEventListener:(type,fn)=>{if(type==='DOMContentLoaded'&&typeof fn==='function'&&ready.length<32)ready.push(fn);}};"
-        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr','__value','__setValue'])delete globalThis[key];"
-        "  return (path,formChange,submitter)=>{if(path===undefined){for(const fn of ready)fn.call(document,{type:'DOMContentLoaded'});return;}"
+        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr','__value','__setValue','__validate'])delete globalThis[key];"
+        "  return (path,formChange,submitter,invalid)=>{if(path===undefined){for(const fn of ready)fn.call(document,{type:'DOMContentLoaded'});return;}"
         "    const byId=id=>node('[data-xbw-node=\"'+id+'\"]',true);"
-        "    for(const type of submitter?['submit']:formChange?['input','change']:['click']){"
+        "    for(const type of invalid?['invalid']:submitter?['submit']:formChange?['input','change']:['click']){"
         "    let stopped=false,immediate=false,canceled=false;"
-        "    const event={type,target:byId(path[0]),currentTarget:null,bubbles:true,"
-        "      cancelable:type==='submit',get defaultPrevented(){return canceled;},"
-        "      preventDefault(){if(type==='submit')canceled=true;},"
+        "    const event={type,target:byId(path[0]),currentTarget:null,bubbles:!invalid,"
+        "      cancelable:!!submitter||invalid,get defaultPrevented(){return canceled;},"
+        "      preventDefault(){if(submitter||invalid)canceled=true;},"
         "      stopPropagation(){stopped=true;},stopImmediatePropagation(){stopped=immediate=true;}};"
         "    if(submitter)event.submitter=byId(submitter);"
         "    const pending=listeners.slice();"
@@ -620,7 +627,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "          try{entry[2].call(event.currentTarget,event);}catch(error){console.error(error);}}"
         "        if(immediate)break;}"
         "      if(stopped)break;}}finally{event.currentTarget=null;}if(canceled)return true;}return false;};"
-        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle,__getAttr,__setAttr,__removeAttr,__value,__setValue);";
+        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle,__getAttr,__setAttr,__removeAttr,__value,__setValue,__validate);";
     if (live) {
         run->fetch = script_fetch_open(ctx, address, browser_ca_file());
         if (run->fetch) {
@@ -635,6 +642,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     if (JS_IsException(ready)) {
         free_exception(ctx);
     } else {
+        run->dispatch = ready;
         for (size_t i = 0; i < count && !interrupt(ctx, run); ++i) {
             char filename[24];
             snprintf(filename, sizeof(filename), "<inline-%u>", (unsigned)i);
@@ -660,10 +668,8 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         }
     }
     free(source);
-    if (live && !JS_IsException(ready)) {
-        run->dispatch = ready;
+    if (live && !JS_IsException(ready))
         return run;
-    }
     JS_FreeValue(ctx, ready);
     script_fetch_close(run->fetch);
     clear_all_timers(run);
@@ -683,25 +689,18 @@ struct script_run *browser_script_start(lxb_html_document_t *document, browser_r
     return run_scripts(document, load, context, true, address);
 }
 
-static bool dispatch_event(struct script_run *run, lxb_dom_node_t *target, bool form_change,
-                           const char *submitter, bool *canceled)
+static void call_event(struct script_run *run, lxb_dom_node_t *target, bool form_change,
+                       const char *submitter, bool invalid, bool *canceled)
 {
-    if (!run || !target)
-        return false;
-    JS_UpdateStackTop(run->runtime);
-    run->deadline = now_ms() + 12;
-    run->interrupt_checks = 0;
-    run->dom_calls = DOM_CALL_LIMIT;
-    run->changed = false;
     JSContext *ctx = run->context;
     JSValue argument = JS_NewArray(ctx);
     if (JS_IsException(argument)) {
         free_exception(ctx);
-        return false;
+        return;
     }
     unsigned count = 0;
     for (lxb_dom_node_t *node = target;
-         node && count < 64; node = node->parent) {
+         node && count < (invalid ? 1u : 64u); node = node->parent) {
         if (node->type != LXB_DOM_NODE_TYPE_ELEMENT)
             continue;
         size_t size = 0;
@@ -713,12 +712,17 @@ static bool dispatch_event(struct script_run *run, lxb_dom_node_t *target, bool 
                                  JS_NewStringLen(ctx, (const char *)serial, size)) < 0) {
             JS_FreeValue(ctx, argument);
             free_exception(ctx);
-            return false;
+            return;
         }
     }
+    if (!count) {
+        JS_FreeValue(ctx, argument);
+        return;
+    }
     JSValue arguments[] = {argument, JS_NewBool(ctx, form_change),
-                           submitter ? JS_NewString(ctx, submitter) : JS_UNDEFINED};
-    JSValue result = JS_Call(ctx, run->dispatch, JS_UNDEFINED, 3, arguments);
+                           submitter ? JS_NewString(ctx, submitter) : JS_UNDEFINED,
+                           JS_NewBool(ctx, invalid)};
+    JSValue result = JS_Call(ctx, run->dispatch, JS_UNDEFINED, 4, arguments);
     if (canceled && !JS_IsException(result))
         *canceled = JS_ToBool(ctx, result) != 0;
     JS_FreeValue(ctx, arguments[2]);
@@ -726,6 +730,19 @@ static bool dispatch_event(struct script_run *run, lxb_dom_node_t *target, bool 
         free_exception(run->context);
     JS_FreeValue(run->context, result);
     JS_FreeValue(run->context, argument);
+}
+
+static void begin_event(struct script_run *run)
+{
+    JS_UpdateStackTop(run->runtime);
+    run->deadline = now_ms() + 12;
+    run->interrupt_checks = 0;
+    run->dom_calls = DOM_CALL_LIMIT;
+    run->changed = false;
+}
+
+static void finish_event(struct script_run *run)
+{
     for (unsigned i = 0; i < JOB_LIMIT && !interrupt(run->context, run); ++i) {
         JSContext *job = NULL;
         int status = JS_ExecutePendingJob(run->runtime, &job);
@@ -734,7 +751,43 @@ static bool dispatch_event(struct script_run *run, lxb_dom_node_t *target, bool 
         if (status <= 0)
             break;
     }
+}
+
+static bool dispatch_event(struct script_run *run, lxb_dom_node_t *target, bool form_change)
+{
+    if (!run || !target)
+        return false;
+    begin_event(run);
+    call_event(run, target, form_change, NULL, false, NULL);
+    finish_event(run);
     return run->changed;
+}
+
+struct validation {
+    struct script_run *run;
+    bool report;
+};
+
+static void invalid_event(lxb_dom_node_t *control, void *context)
+{
+    const struct validation *validation = context;
+    struct script_run *run = validation->run;
+    bool canceled = false;
+    if (!interrupt(run->context, run))
+        call_event(run, control, false, NULL, true, &canceled);
+    if (validation->report && !canceled)
+        run->validation_hint = true;
+}
+
+static bool validate(struct script_run *run, lxb_dom_node_t *target, bool report)
+{
+    if (run->validating)
+        return !form_visit_invalid(target, NULL, NULL);
+    run->validating = true;
+    struct validation validation = {run, report};
+    const bool valid = !form_visit_invalid(target, invalid_event, &validation);
+    run->validating = false;
+    return valid;
 }
 
 static lxb_dom_node_t *event_target(struct script_run *run, const char *id)
@@ -751,20 +804,43 @@ static lxb_dom_node_t *event_target(struct script_run *run, const char *id)
 
 bool browser_script_click(struct script_run *run, const char *id)
 {
-    return dispatch_event(run, event_target(run, id), false, NULL, NULL);
+    return dispatch_event(run, event_target(run, id), false);
 }
 
 bool browser_script_form_changed(struct script_run *run, const char *id)
 {
-    return dispatch_event(run, event_target(run, id), true, NULL, NULL);
+    return dispatch_event(run, event_target(run, id), true);
 }
 
 bool browser_script_submit(struct script_run *run, lxb_dom_node_t *form,
-                           lxb_dom_node_t *submitter, bool *canceled)
+                           lxb_dom_node_t *submitter, bool *canceled, bool *missing_required)
 {
     const char *id = form_control_node_id(submitter);
-    *canceled = run != NULL;
-    return id && dispatch_event(run, form, false, id, canceled);
+    *canceled = false;
+    *missing_required = false;
+    if (!form)
+        return false;
+    const bool skip = form_skips_validation(form, submitter);
+    if (!run) {
+        *missing_required = !skip && form_required_missing(form, submitter);
+        return false;
+    }
+    begin_event(run);
+    *canceled = true;
+    *missing_required = !skip && !validate(run, form, true);
+    if (!*missing_required && id)
+        call_event(run, form, false, id, false, canceled);
+    finish_event(run);
+    return run->changed;
+}
+
+bool browser_script_take_validation_hint(struct script_run *run)
+{
+    if (!run)
+        return false;
+    const bool hint = run->validation_hint;
+    run->validation_hint = false;
+    return hint;
 }
 
 bool browser_script_timer_due(const struct script_run *run)
