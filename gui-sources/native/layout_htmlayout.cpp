@@ -2250,6 +2250,16 @@ extern "C" lxb_dom_node_t *browser_layout_form_node(struct browser_layout *layou
     return nullptr;
 }
 
+extern "C" lxb_dom_node_t *browser_layout_find_form_node(struct browser_layout *layout, const char *id)
+{
+    auto *e = reinterpret_cast<engine *>(layout);
+    if (e && id && *id)
+        for (const auto &ref : e->refs)
+            if (ref->is_element && e->attribute(ref->dom, "data-xbw-node") == id)
+                return ref->dom;
+    return nullptr;
+}
+
 extern "C" bool browser_layout_repaint_form(struct browser_layout *layout, struct browser_image *image)
 {
     auto *e = reinterpret_cast<engine *>(layout);

@@ -719,9 +719,36 @@ static lxb_dom_node_t *live_control(struct live_markup *page, const char *node_i
     return NULL;
 }
 
-bool live_markup_activate_form_control(struct live_markup *page, const char *node_id)
+bool live_markup_click_control(struct live_markup *page, const char *node_id, bool *edit)
 {
-    return form_control_activate(live_control(page, node_id));
+    *edit = false;
+    lxb_dom_node_t *node = live_control(page, node_id);
+    if (!node)
+        return false;
+    const enum form_control_kind kind = form_control_kind(node);
+    if (kind == FORM_CONTROL_NONE || kind == FORM_CONTROL_SUBMIT)
+        return false;
+    const bool checkable = kind == FORM_CONTROL_CHECKBOX || kind == FORM_CONTROL_RADIO;
+    const bool was_checked = checkable && form_control_checked(node);
+    lxb_dom_node_t *peer = kind == FORM_CONTROL_RADIO ? form_checked_radio_peer(node) : NULL;
+    const bool preactivated = checkable && form_control_activate(node);
+    bool canceled;
+    bool changed = browser_script_click(page->scripts, node_id, &canceled);
+    if (canceled) {
+        if (preactivated)
+            form_restore_checked(node, was_checked, peer);
+        return changed;
+    }
+    const enum form_control_kind current = form_control_kind(node);
+    if (live_control(page, node_id) != node || current != kind)
+        return changed || preactivated;
+    *edit = kind == FORM_CONTROL_TEXT || kind == FORM_CONTROL_PASSWORD;
+    if (preactivated || (!checkable && !*edit && form_control_activate(node))) {
+        lxb_dom_node_t *target = kind == FORM_CONTROL_OPTION ? form_option_select(node) : node;
+        browser_script_form_changed(page->scripts, form_control_node_id(target));
+        return true;
+    }
+    return changed;
 }
 
 bool live_markup_set_form_value(struct live_markup *page, const char *node_id, const char *value)
@@ -740,7 +767,10 @@ bool live_markup_submit(struct live_markup *page, const char *node_id, const cha
         return false;
     bool canceled;
     *changed = browser_script_click(page->scripts, node_id, &canceled);
-    if (canceled)
+    if (canceled || live_control(page, node_id) != submitter)
+        return false;
+    form = form_submitter_owner(submitter);
+    if (!form)
         return false;
     *changed |= browser_script_submit(page->scripts, form, submitter, &canceled, missing_required);
     return !*missing_required && !canceled &&
@@ -761,6 +791,25 @@ bool live_markup_click(struct live_markup *page, const char *node_id, bool *canc
 {
     *canceled = false;
     return page && browser_script_click(page->scripts, node_id, canceled);
+}
+
+bool live_markup_link_url(struct live_markup *page, const char *node_id, const char *document,
+                          const char *base_href, char *out, size_t capacity)
+{
+    lxb_dom_node_t *node = live_control(page, node_id);
+    for (; node; node = node->parent) {
+        if (node->type != LXB_DOM_NODE_TYPE_ELEMENT ||
+            (node->local_name != LXB_TAG_A && node->local_name != LXB_TAG_AREA))
+            continue;
+        char href[BROWSER_URL_BYTES], base[BROWSER_URL_BYTES];
+        if (!read_attribute(node, "href", href, sizeof(href)) || !href[0])
+            return false;
+        const char *against = document && *document ? document : NULL;
+        if (against && base_href && *base_href && !resolve_page_link(against, base_href, base, sizeof(base)))
+            against = base;
+        return resolve_page_link(against, href, out, capacity) == 0;
+    }
+    return false;
 }
 
 void live_markup_close(struct live_markup *page)

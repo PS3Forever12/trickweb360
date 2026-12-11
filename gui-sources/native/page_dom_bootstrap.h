@@ -5,26 +5,100 @@
     "const wrappers=new Map(), listeners=new WeakMap(), eventState=new WeakMap();\n" \
     "const records=new Map();\n" \
     "let notifyPending=false;\n" \
+    "const eventClock=Date.now();\n" \
     "class Event {\n" \
-    "constructor(type,options={}){\n" \
-    "this.type=String(type);this.bubbles=!!options.bubbles;this.cancelable=!!options.cancelable;\n" \
-    "this.target=null;this.currentTarget=null;this.eventPhase=0;\n" \
-    "eventState.set(this,{stop:false,immediate:false,canceled:false,passive:false,active:false});\n" \
-    "}\n" \
-    "get defaultPrevented(){return eventState.get(this).canceled;}\n" \
-    "preventDefault(){const s=eventState.get(this);if(this.cancelable&&!s.passive)s.canceled=true;}\n" \
-    "stopPropagation(){eventState.get(this).stop=true;}\n" \
-    "stopImmediatePropagation(){const s=eventState.get(this);s.stop=s.immediate=true;}\n" \
+    "  constructor(type,options={}){\n" \
+    "    eventState.set(this,{\n" \
+    "      type:String(type),bubbles:!!options.bubbles,cancelable:!!options.cancelable,composed:!!options.composed,\n" \
+    "      timeStamp:Date.now()-eventClock,target:null,currentTarget:null,phase:0,path:[],\n" \
+    "      trusted:false,stop:false,immediate:false,canceled:false,passive:false,active:false\n" \
+    "    });\n" \
+    "  }\n" \
+    "  get type(){return eventState.get(this).type;}\n" \
+    "  get bubbles(){return eventState.get(this).bubbles;}\n" \
+    "  get cancelable(){return eventState.get(this).cancelable;}\n" \
+    "  get composed(){return eventState.get(this).composed;}\n" \
+    "  get target(){return eventState.get(this).target;}\n" \
+    "  get srcElement(){return this.target;}\n" \
+    "  get currentTarget(){return eventState.get(this).currentTarget;}\n" \
+    "  get eventPhase(){return eventState.get(this).phase;}\n" \
+    "  get timeStamp(){return eventState.get(this).timeStamp;}\n" \
+    "  get isTrusted(){return eventState.get(this).trusted;}\n" \
+    "  get defaultPrevented(){return eventState.get(this).canceled;}\n" \
+    "  get cancelBubble(){return eventState.get(this).stop;}\n" \
+    "  set cancelBubble(value){if(value)this.stopPropagation();}\n" \
+    "  get returnValue(){return !this.defaultPrevented;}\n" \
+    "  set returnValue(value){if(!value)this.preventDefault();}\n" \
+    "  composedPath(){return eventState.get(this).path.slice();}\n" \
+    "  preventDefault(){const s=eventState.get(this);if(s.cancelable&&!s.passive)s.canceled=true;}\n" \
+    "  stopPropagation(){eventState.get(this).stop=true;}\n" \
+    "  stopImmediatePropagation(){const s=eventState.get(this);s.stop=s.immediate=true;}\n" \
+    "  initEvent(type,bubbles=false,cancelable=false){\n" \
+    "    const s=eventState.get(this);\n" \
+    "    if(!s.active)Object.assign(s,{type:String(type),bubbles:!!bubbles,cancelable:!!cancelable,\n" \
+    "      target:null,stop:false,immediate:false,canceled:false,trusted:false});\n" \
+    "  }\n" \
     "}\n" \
     "Object.assign(Event,{NONE:0,CAPTURING_PHASE:1,AT_TARGET:2,BUBBLING_PHASE:3});\n" \
     "Object.assign(Event.prototype,Event);\n" \
+    "const details=new WeakMap();\n" \
     "class CustomEvent extends Event {\n" \
-    "constructor(type,options={}){super(type,options);this.detail=options.detail??null;}\n" \
+    "  constructor(type,options={}){super(type,options);details.set(this,options.detail??null);}\n" \
+    "  get detail(){return details.get(this);}\n" \
+    "  initCustomEvent(type,bubbles,cancelable,detail){\n" \
+    "    if(!eventState.get(this).active){this.initEvent(type,bubbles,cancelable);details.set(this,detail);}\n" \
+    "  }\n" \
     "}\n" \
+    "const handlers=new WeakMap();\n" \
+    "const handlerTypes=['click','input','change','submit','invalid','keydown','keyup','focus','blur',\n" \
+    "  'focusin','focusout','pointerdown','pointerup','mousedown','mouseup','load','error','reset'];\n" \
+    "function handlerSlot(target,type){\n" \
+    "  let map=handlers.get(target);\n" \
+    "  if(!map){map=new Map();handlers.set(target,map);}\n" \
+    "  return map;\n" \
+    "}\n" \
+    "function setHandler(target,type,value,content){\n" \
+    "  const map=handlerSlot(target,type);\n" \
+    "  let slot=map.get(type);\n" \
+    "  if(slot&&slot.registered){\n" \
+    "    if(typeof value==='function'){slot.value=value;slot.content=content;return;}\n" \
+    "    removeListener.call(target,type,slot.listener,false);\n" \
+    "  }\n" \
+    "  slot={value:typeof value==='function'?value:null,content,registered:false,listener:null};\n" \
+    "  map.set(type,slot);\n" \
+    "  if(slot.value){\n" \
+    "    slot.listener=function(event){if(slot.value.call(this,event)===false)event.preventDefault();};\n" \
+    "    addListener.call(target,type,slot.listener,false,true);\n" \
+    "    slot.registered=true;\n" \
+    "  }\n" \
+    "}\n" \
+    "function syncHandler(target,type){\n" \
+    "  if(!handlerTypes.includes(type)||typeof target.getAttribute!=='function')return;\n" \
+    "  const source=target.getAttribute('on'+type);\n" \
+    "  const old=handlers.get(target)?.get(type);\n" \
+    "  if(old&&old.content===source)return;\n" \
+    "  // A property assignment overrides the content attribute until that attribute changes.\n" \
+    "  if(old?.content===undefined&&old?.override===source)return;\n" \
+    "  let fn=null;\n" \
+    "  if(source!==null)try{fn=Function('event',source);}catch(error){console.error(error);}\n" \
+    "  setHandler(target,type,fn,source);\n" \
+    "}\n" \
+    "const handlerDescriptors=Object.fromEntries(handlerTypes.map(type=>['on'+type,{\n" \
+    "  configurable:true,\n" \
+    "  get(){syncHandler(this,type);return handlers.get(this)?.get(type)?.value??null;},\n" \
+    "  set(fn){\n" \
+    "    syncHandler(this,type);\n" \
+    "    setHandler(this,type,fn,undefined);\n" \
+    "    handlerSlot(this,type).get(type).override=this.getAttribute?.('on'+type)??null;\n" \
+    "  }\n" \
+    "}]));\n" \
+    "const elementEventHandlers=Object.defineProperties({},handlerDescriptors);\n" \
+    "function installHandlers(target){return Object.defineProperties(target,handlerDescriptors);}\n" \
     "let listenerCount=0;\n" \
-    "function addListener(type,fn,options){\n" \
+    "function addListener(type,fn,options,internal=false){\n" \
     "if(typeof fn!=='function'&&!(fn&&typeof fn==='object'))return;\n" \
     "type=String(type);\n" \
+    "if(!internal)syncHandler(this,type);\n" \
     "const capture=typeof options==='boolean'?options:!!options?.capture;\n" \
     "const signal=typeof options==='object'?options?.signal:null;\n" \
     "if(signal?.aborted)return;\n" \
@@ -50,7 +124,7 @@
     "}\n" \
     "function invoke(target,event,capture,phase){\n" \
     "const s=eventState.get(event), list=listeners.get(target);\n" \
-    "event.currentTarget=target;event.eventPhase=phase;\n" \
+    "s.currentTarget=target;s.phase=phase;\n" \
     "for(const entry of list?.slice()??[]){\n" \
     "if(s.immediate)break;\n" \
     "if(entry.type!==event.type||entry.capture!==capture||!list.includes(entry))continue;\n" \
@@ -63,10 +137,11 @@
     "finally{s.passive=false;}\n" \
     "}\n" \
     "}\n" \
-    "function dispatch(path,event){\n" \
+    "function dispatch(path,event,trusted=false){\n" \
     "const s=eventState.get(event);\n" \
-    "if(!s||s.active||!event.type)throw new TypeError('Invalid event');\n" \
-    "s.active=true;event.target=path[0];\n" \
+    "if(!s||s.active||!s.type)throw new TypeError('Invalid event');\n" \
+    "for(const target of path)syncHandler(target,s.type);\n" \
+    "s.active=true;s.target=path[0];s.path=path;s.trusted=trusted;\n" \
     "try{\n" \
     "for(let i=path.length-1;i>0&&!s.stop;i--)invoke(path[i],event,true,1);\n" \
     "if(!s.stop){\n" \
@@ -76,7 +151,7 @@
     "if(event.bubbles)for(let i=1;i<path.length&&!s.stop;i++)invoke(path[i],event,false,3);\n" \
     "}finally{\n" \
     "s.active=s.stop=s.immediate=false;\n" \
-    "event.currentTarget=null;event.eventPhase=0;\n" \
+    "s.currentTarget=null;s.phase=0;s.path=[];\n" \
     "}\n" \
     "return !s.canceled;\n" \
     "}\n" \
@@ -148,7 +223,7 @@
     "if(key==null)return null;\n" \
     "if(wrappers.has(key))return wrappers.get(key);\n" \
     "const tag=tree(7,key);\n" \
-    "const obj=elementWrapper(key);\n" \
+    "const obj=Object.setPrototypeOf(elementWrapper(key),elementEventHandlers);\n" \
     "keys.set(obj,key);wrappers.set(key,obj);\n" \
     "const childList=()=>tree(4,key).map(wrap);\n" \
     "const siblings=()=>obj.parentNode?.childNodes??[];\n" \
@@ -201,7 +276,7 @@
     "function initializeDocument(){\n" \
     "globalThis.Event=Event;globalThis.CustomEvent=CustomEvent;globalThis.EventTarget=EventTarget;\n" \
     "globalThis.MutationObserver=MutationObserver;\n" \
-    "globalThis.document={\n" \
+    "globalThis.document=installHandlers({\n" \
     "...eventMethods,\n" \
     "getElementById:id=>node(id,false),\n" \
     "querySelectorAll:selector=>tree(8,null,String(selector)).map(wrap),\n" \
@@ -210,11 +285,11 @@
     "createTextNode:text=>wrap(tree(2,String(text))),\n" \
     "get documentElement(){return wrap(tree(9,null));},\n" \
     "get body(){return node('body',true);}\n" \
-    "};\n" \
-    "Object.assign(globalThis,eventMethods);\n" \
+    "});\n" \
+    "Object.assign(globalThis,eventMethods);installHandlers(globalThis);\n" \
     "}\n" \
     "function nativeEvent(path,formChange,submitter,invalid){\n" \
-    "if(path===undefined){document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));return false;}\n" \
+    "if(path===undefined){dispatch([document,globalThis],new Event('DOMContentLoaded',{bubbles:true}),true);return false;}\n" \
     "const target=node('[data-xbw-node=\"'+path[0]+'\"]',true);\n" \
     "if(!target)return false;\n" \
     "const targets=eventPath(target);\n" \
@@ -222,7 +297,7 @@
     "for(const type of invalid?['invalid']:submitter?['submit']:formChange?['input','change']:['click']){\n" \
     "const event=new Event(type,{bubbles:!invalid,cancelable:!!submitter||invalid||type==='click'});\n" \
     "if(submitter)event.submitter=node('[data-xbw-node=\"'+submitter+'\"]',true);\n" \
-    "if(!dispatch(targets,event))canceled=true;\n" \
+    "if(!dispatch(targets,event,true))canceled=true;\n" \
     "}\n" \
     "return canceled;\n" \
     "}\n"

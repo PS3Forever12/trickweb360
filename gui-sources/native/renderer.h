@@ -49,7 +49,7 @@ struct live_markup *live_markup_open(const char *html, size_t length, browser_re
 char *live_markup_snapshot(struct live_markup *page, size_t *written);
 bool live_markup_timer_due(const struct live_markup *page);
 bool live_markup_tick(struct live_markup *page);
-bool live_markup_activate_form_control(struct live_markup *page, const char *node_id);
+bool live_markup_click_control(struct live_markup *page, const char *node_id, bool *edit);
 bool live_markup_set_form_value(struct live_markup *page, const char *node_id, const char *value);
 struct form_submission;
 bool live_markup_submit(struct live_markup *page, const char *node_id, const char *document_url,
@@ -57,6 +57,8 @@ bool live_markup_submit(struct live_markup *page, const char *node_id, const cha
 bool live_markup_take_validation_hint(struct live_markup *page);
 bool live_markup_form_changed(struct live_markup *page, const char *node_id);
 bool live_markup_click(struct live_markup *page, const char *node_id, bool *canceled);
+bool live_markup_link_url(struct live_markup *page, const char *node_id, const char *document,
+                          const char *base_href, char *out, size_t capacity);
 void live_markup_close(struct live_markup *page);
 
 void render_html_test(const char *html, size_t length, char *out, size_t capacity);

@@ -147,12 +147,14 @@ struct navigation {
     unsigned prepass_images;
     struct live_markup *live;
     char live_event[16];
-    char live_click_url[BROWSER_URL_BYTES];
+    bool live_follow_link;
     bool live_timer;
     bool live_form_change;
 #ifdef XB360_LAYOUT_HTMLAYOUT
     struct form_submission pending_form;
     char live_submitter[16];
+    char live_control_click[16];
+    char live_edit_control[16];
     bool missing_required;
 #endif
 #endif
@@ -560,6 +562,18 @@ static void *navigate(void *context)
     layout_resource_deadline = monotonic_ms() + 6000;
 #endif
 #ifdef XB360_LAYOUT_HTMLAYOUT
+    if (nav->live_control_click[0]) {
+        bool edit_control;
+        const bool changed = live_markup_click_control(nav->live, nav->live_control_click, &edit_control);
+        if (changed) {
+            const bool external = strncmp(nav->url, "about:", 6) != 0;
+            snapshot_layout(nav, external ? nav->effective_url : nav->url, external);
+        }
+        if (edit_control)
+            snprintf(nav->live_edit_control, sizeof(nav->live_edit_control), "%s", nav->live_control_click);
+        nav->live_control_click[0] = 0;
+        goto done;
+    }
     if (nav->live_submitter[0]) {
         bool changed;
         const bool prepared = live_markup_submit(nav->live, nav->live_submitter, nav->effective_url,
@@ -595,11 +609,15 @@ static void *navigate(void *context)
         const bool changed = form_change ? live_markup_form_changed(nav->live, nav->live_event) :
                              timer ? live_markup_tick(nav->live) :
                                      live_markup_click(nav->live, nav->live_event, &canceled);
-        nav->live_event[0] = 0;
-        const bool follow = nav->live_click_url[0] && !canceled && !atomic_load(&nav->cancel);
+        const char prefix[] = "site:js:";
+        char target[BROWSER_URL_BYTES];
+        const bool follow = nav->live_follow_link && !canceled && !atomic_load(&nav->cancel) &&
+            live_markup_link_url(nav->live, nav->live_event, nav->effective_url, nav->links.base_href,
+                                 target, sizeof(target) - (sizeof(prefix) - 1));
         if (follow)
-            snprintf(nav->url, sizeof(nav->url), "%s", nav->live_click_url);
-        nav->live_click_url[0] = 0;
+            snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, target);
+        nav->live_event[0] = 0;
+        nav->live_follow_link = false;
         if (!follow) {
             if (changed) {
                 const bool external = strncmp(nav->url, "about:", 6) != 0;
@@ -692,6 +710,41 @@ static void *navigate(void *context)
             load_demo_image, nav->viewport_width, nav->viewport_height, &nav->image);
         snprintf(nav->result, sizeof(nav->result), "%s", nav->layout ?
                  "Graphics test. Left stick or D-pad: scroll." : "Graphics test unavailable. Keep reader.ttf beside the XEX.");
+        goto report;
+    }
+    if (!strcmp(nav->url, "about:events")) {
+        static const char html[] =
+            "<!doctype html><meta charset=utf-8>"
+            "<style>body{margin:30px;font:22px sans-serif}"
+            "button,a,input[type=checkbox]{background:#e2ebfc;color:#102040;padding:8px}"
+            "input[type=checkbox]{width:30px;height:30px;border:2px solid #253a55}</style>"
+            "<h1>TrickWeb360 event test</h1><p>A on an item runs the check.</p>"
+            "<section id=area><p><button id=phases type=button>Event phases</button></p>"
+            "<p><input id=check type=checkbox> Canceled checkbox</p>"
+            "<p><a id=link href='https://example.com/'>Canceled link</a></p>"
+            "<form id=form action='https://example.com/'><p><button>Cancel form submission</button></p></form></section>"
+            "<p id=result>Ready.</p><script>"
+            "const el=id=>document.getElementById(id);"
+            "const area=el('area'),out=el('result');"
+            "function report(name,ok){out.textContent=(ok?'PASS: ':'FAIL: ')+name;}"
+            "let phases=[];"
+            "area.addEventListener('click',e=>{"
+            " if(e.target===el('phases'))phases=[e.eventPhase];},true);"
+            "el('phases').onclick=e=>{phases.push(e.eventPhase);};"
+            "area.addEventListener('click',e=>{"
+            " if(e.target===el('phases')){phases.push(e.eventPhase);report('capture, target, bubble',phases.join(',')==='1,2,3');}});"
+            "el('check').onclick=e=>{"
+            " const wasCheckedDuringClick=e.target.checked;"
+            " e.preventDefault();"
+            " setTimeout(()=>report('checkbox rolled back',wasCheckedDuringClick&&!el('check').checked),0);};"
+            "el('link').onclick=e=>{e.preventDefault();report('link canceled',e.defaultPrevented);};"
+            "el('form').onsubmit=e=>{e.preventDefault();report('submit canceled',e.defaultPrevented);};"
+            "</script>";
+        nav->live = live_markup_open(html, sizeof(html) - 1, NULL, NULL, NULL);
+        if (!nav->live || !snapshot_layout(nav, nav->url, false))
+            snprintf(nav->result, sizeof(nav->result), "Event test unavailable. Keep reader.ttf beside the XEX.");
+        else
+            snprintf(nav->result, sizeof(nav->result), "Event test ready.");
         goto report;
     }
     if (!strcmp(nav->url, "about:layout") || !strcmp(nav->url, "about:test36") || !strcmp(nav->url, "about:test37")) {
@@ -2011,10 +2064,12 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 nav->requested = false;
 #ifdef XB360_LAYOUT
                 nav->live_event[0] = 0;
-                nav->live_click_url[0] = 0;
+                nav->live_follow_link = false;
                 nav->live_form_change = false;
 #ifdef XB360_LAYOUT_HTMLAYOUT
                 nav->missing_required = false;
+                nav->live_control_click[0] = 0;
+                nav->live_edit_control[0] = 0;
 #endif
 #endif
                 site_pending = false;
@@ -2027,6 +2082,20 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 remember_address(&tab->history, nav->url);
             working = false;
 #ifdef XB360_LAYOUT_HTMLAYOUT
+            if (nav->live_edit_control[0]) {
+                editing_control = browser_layout_find_form_node(nav->layout, nav->live_edit_control);
+                nav->live_edit_control[0] = 0;
+                const enum form_control_kind kind = form_control_kind(editing_control);
+                if (kind == FORM_CONTROL_TEXT || kind == FORM_CONTROL_PASSWORD) {
+                    password_entry = kind == FORM_CONTROL_PASSWORD;
+                    form_entry = true;
+                    memset(entry, 0, sizeof(entry));
+                    key = 0;
+                    panel = KEYBOARD;
+                } else {
+                    editing_control = NULL;
+                }
+            }
             if (nav->missing_required) {
                 snprintf(page_hint, sizeof(page_hint), "Fill in the required fields.");
                 page_hint_until = monotonic_ms() + 3000;
@@ -2425,8 +2494,13 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                             lxb_dom_node_t *control = browser_layout_form_node(nav->layout, x, y);
                             enum form_control_kind kind = form_control_kind(control);
                             const char *control_id = form_control_node_id(control);
-                            if (kind == FORM_CONTROL_SUBMIT && nav->live && control_id) {
+                            if (form_control_disabled(control)) {
+                                xsdk_log_write("input: disabled form control ignored");
+                            } else if (kind == FORM_CONTROL_SUBMIT && nav->live && control_id) {
                                 snprintf(nav->live_submitter, sizeof(nav->live_submitter), "%s", control_id);
+                                submit = true;
+                            } else if (kind != FORM_CONTROL_NONE && kind != FORM_CONTROL_SUBMIT && nav->live && control_id) {
+                                snprintf(nav->live_control_click, sizeof(nav->live_control_click), "%s", control_id);
                                 submit = true;
                             } else if (kind == FORM_CONTROL_SUBMIT &&
                                        form_required_missing(form_submitter_owner(control), control)) {
@@ -2451,15 +2525,6 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                             } else if (kind == FORM_CONTROL_CHECKBOX || kind == FORM_CONTROL_RADIO ||
                                        kind == FORM_CONTROL_SELECT || kind == FORM_CONTROL_OPTION) {
                                 if (form_control_activate(control)) {
-                                    const char *id = form_control_node_id(control);
-                                    if (id && live_markup_activate_form_control(nav->live, id)) {
-                                        lxb_dom_node_t *event_target = kind == FORM_CONTROL_OPTION ?
-                                            form_option_select(control) : control;
-                                        const char *event_id = form_control_node_id(event_target);
-                                        if (event_id)
-                                            snprintf(nav->live_event, sizeof(nav->live_event), "%s", event_id);
-                                        nav->live_form_change = nav->live_event[0] != 0;
-                                    }
                                     xsdk_log_write("input: activated form control kind=%d", kind);
                                     browser_layout_repaint_form(nav->layout, &nav->image);
                                     if (kind == FORM_CONTROL_SELECT) {
@@ -2497,7 +2562,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                     if (!resolve_page_link(base, href, target, sizeof(target) - strlen(prefix))) {
                                         if (nav->live && id[0]) {
                                             snprintf(nav->live_event, sizeof(nav->live_event), "%s", id);
-                                            snprintf(nav->live_click_url, sizeof(nav->live_click_url), "%s%s", prefix, target);
+                                            nav->live_follow_link = true;
                                         } else {
                                             snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, target);
                                         }
@@ -2785,10 +2850,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
 #ifdef XB360_LAYOUT_HTMLAYOUT
                 form_submission_free(&nav->pending_form);
                 nav->live_submitter[0] = 0;
+                nav->live_control_click[0] = 0;
 #endif
 #ifdef XB360_LAYOUT
                 nav->live_event[0] = 0;
-                nav->live_click_url[0] = 0;
+                nav->live_follow_link = false;
                 nav->live_form_change = false;
 #endif
                 snprintf(nav->result, sizeof(nav->result), "Could not start navigation.");

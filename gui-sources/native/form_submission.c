@@ -171,6 +171,52 @@ static bool set_boolean(lxb_dom_node_t *node, const char *name, bool value)
                                          (const lxb_char_t *)"", 0) != NULL;
 }
 
+bool form_control_disabled(lxb_dom_node_t *node)
+{
+    if (tag(node, LXB_TAG_OPTION)) {
+        lxb_dom_node_t *select = form_option_select(node);
+        return !enabled_option(node) || (select && disabled(select));
+    }
+    return (tag(node, LXB_TAG_INPUT) || tag(node, LXB_TAG_TEXTAREA) || tag(node, LXB_TAG_BUTTON) ||
+            tag(node, LXB_TAG_SELECT)) && disabled(node);
+}
+
+bool form_control_checked(lxb_dom_node_t *node)
+{
+    return has_attr(node, "checked");
+}
+
+static lxb_dom_node_t *tree_root(lxb_dom_node_t *node)
+{
+    while (node->parent)
+        node = node->parent;
+    return node;
+}
+
+static bool same_radio_group(lxb_dom_node_t *node, lxb_dom_node_t *peer, lxb_dom_node_t *root)
+{
+    if (node == peer || !tag(peer, LXB_TAG_INPUT) || !same(attr(peer, "type"), "radio"))
+        return false;
+    const char *name = attr(node, "name"), *other = attr(peer, "name");
+    return name && *name && other && !strcmp(name, other) && form_owner(node, root) == form_owner(peer, root);
+}
+
+lxb_dom_node_t *form_checked_radio_peer(lxb_dom_node_t *node)
+{
+    lxb_dom_node_t *root = tree_root(node);
+    for (lxb_dom_node_t *p = root; p; p = next_in(p, root))
+        if (has_attr(p, "checked") && same_radio_group(node, p, root))
+            return p;
+    return NULL;
+}
+
+void form_restore_checked(lxb_dom_node_t *node, bool checked, lxb_dom_node_t *peer)
+{
+    set_boolean(node, "checked", checked);
+    if (peer && tree_root(node) == tree_root(peer) && same_radio_group(node, peer, tree_root(node)))
+        set_boolean(peer, "checked", true);
+}
+
 bool form_control_activate(lxb_dom_node_t *node)
 {
     const enum form_control_kind kind = form_control_kind(node);
@@ -181,22 +227,12 @@ bool form_control_activate(lxb_dom_node_t *node)
     if (kind == FORM_CONTROL_RADIO) {
         if (has_attr(node, "checked"))
             return false;
-        lxb_dom_node_t *root = node;
-        while (root->parent)
-            root = root->parent;
-        const char *name = attr(node, "name");
-        lxb_dom_node_t *owner = form_owner(node, root);
+        lxb_dom_node_t *root = tree_root(node);
         if (!set_boolean(node, "checked", true))
             return false;
-        if (name && *name)
-            for (lxb_dom_node_t *p = root; p; p = next_in(p, root)) {
-                if (p == node || !tag(p, LXB_TAG_INPUT) || !same(attr(p, "type"), "radio") ||
-                    !has_attr(p, "checked"))
-                    continue;
-                const char *other = attr(p, "name");
-                if (other && !strcmp(other, name) && form_owner(p, root) == owner)
-                    set_boolean(p, "checked", false);
-            }
+        for (lxb_dom_node_t *p = root; p; p = next_in(p, root))
+            if (has_attr(p, "checked") && same_radio_group(node, p, root))
+                set_boolean(p, "checked", false);
         return true;
     }
     if (kind != FORM_CONTROL_SELECT)
