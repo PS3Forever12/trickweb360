@@ -786,7 +786,7 @@ struct engine {
 
             std::string next_base = css_base;
             if (tag == "img" || tag == "image" || tag == "source" || tag == "video" || tag == "canvas" ||
-                tag == "input" || tag == "embed" || tag == "iframe") {
+                tag == "input" || tag == "textarea" || tag == "select" || tag == "embed" || tag == "iframe") {
                 std::string src = attribute(child, "src");
                 if (src.empty())
                     src = attribute(child, "data-src");
@@ -1225,6 +1225,38 @@ struct engine {
                                                child_clip[0], child_clip[1], child_clip[2], child_clip[3], image_clip))
                 push_image(it->second, abs_x + (c.width - w) * 0.5f, abs_y + (c.height - h) * 0.5f,
                            w, h, image_clip, next_layer, is_fixed);
+        }
+
+        const auto *control = static_cast<const node_ref *>(hl_node_get_userdata(n));
+        if (!hidden && control && control->tag == "input" && c.width > 0 && c.height > 0) {
+            const std::string type = attribute(control->dom, "type");
+            const bool button = type == "submit" || type == "reset" || type == "button";
+            if (button || type.empty() || type == "text" || type == "search" ||
+                type == "email" || type == "url" || type == "tel" || type == "password" ||
+                type == "number") {
+                std::string label = attribute(control->dom, "value");
+                text_ctx label_style = text;
+                if (type == "password" && !label.empty())
+                    label.assign(std::min<size_t>(label.size(), 64), '*');
+                else if (label.empty() && (type == "submit" || type == "reset"))
+                    label = type == "submit" ? "Submit" : "Reset";
+                else if (label.empty() && !button) {
+                    label = attribute(control->dom, "placeholder");
+                    label_style.color = (label_style.color & 0x00FFFFFFu) | 0x99000000u;
+                }
+                float field_clip[4] = {abs_x, abs_y, c.width, c.height};
+                if (!label.empty() && (!child_clip || clips_intersect(abs_x, abs_y, c.width, c.height,
+                    child_clip[0], child_clip[1], child_clip[2], child_clip[3], field_clip))) {
+                    hl_text_run run{};
+                    run.x = 2.0f;
+                    run.height = std::min(c.height, text.size * 1.2f);
+                    run.y = (c.height - run.height) * 0.5f;
+                    run.width = c.width;
+                    run.text = label.c_str();
+                    run.text_len = label.size();
+                    push_text(n, run, abs_x, abs_y, field_clip, next_layer, label_style, is_fixed);
+                }
+            }
         }
 
         size_t runs = hl_node_text_run_count(n);
@@ -1880,8 +1912,8 @@ extern "C" bool browser_layout_click_target(struct browser_layout *layout, unsig
             node_ref *ref = static_cast<node_ref *>(hl_node_get_userdata(n));
             if (!ref || !ref->is_element)
                 continue;
-            if (node && node_capacity && ref->dom) {
-                std::string id = e->attribute(ref->dom, "id");
+            if (node && node_capacity && !node[0] && ref->dom) {
+                std::string id = e->attribute(ref->dom, "data-xbw-node");
                 if (!id.empty()) {
                     std::strncpy(node, id.c_str(), node_capacity - 1);
                     node[node_capacity - 1] = 0;
