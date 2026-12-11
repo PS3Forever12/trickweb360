@@ -19,6 +19,14 @@ enum {
     EXTERNAL_LIMIT = 2, DOM_CALL_LIMIT = 256, JOB_LIMIT = 64, STACK_LIMIT = 96 * 1024, TIME_LIMIT_MS = 250
 };
 
+enum { TIMER_CAPACITY = 24, TIMER_BATCH = 4 };
+
+struct script_timer {
+    JSValue callback;
+    uint64_t due;
+    uint32_t id, interval;
+};
+
 struct script_run {
     lxb_dom_document_t *document;
     size_t allocated;
@@ -29,6 +37,8 @@ struct script_run {
     JSContext *context;
     JSValue dispatch;
     bool changed;
+    uint32_t next_timer;
+    struct script_timer timers[TIMER_CAPACITY];
 };
 
 union allocation {
@@ -292,6 +302,58 @@ static void free_exception(JSContext *ctx)
     JS_FreeValue(ctx, error);
 }
 
+static JSValue schedule_timer(JSContext *ctx, JSValueConst self, int argc,
+                              JSValueConst *argv, int repeating)
+{
+    (void)self;
+    if (!argc || !JS_IsFunction(ctx, argv[0]))
+        return JS_ThrowTypeError(ctx, "Timer requires a function");
+    double delay = 0;
+    if (argc > 1 && JS_ToFloat64(ctx, &delay, argv[1]) < 0)
+        return JS_EXCEPTION;
+    uint32_t ms = delay >= 2147483647.0 ? 2147483647u :
+                  delay >= 4 ? (uint32_t)delay : 4;
+    struct script_run *run = JS_GetContextOpaque(ctx);
+    for (unsigned i = 0; i < TIMER_CAPACITY; ++i) {
+        struct script_timer *timer = &run->timers[i];
+        if (timer->id)
+            continue;
+        if (run->next_timer == UINT32_MAX)
+            break;
+        timer->id = ++run->next_timer;
+        timer->due = now_ms() + ms;
+        timer->interval = repeating ? ms : 0;
+        timer->callback = JS_DupValue(ctx, argv[0]);
+        return JS_NewUint32(ctx, timer->id);
+    }
+    return JS_ThrowRangeError(ctx, "Timer budget exceeded");
+}
+
+static JSValue clear_timer(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv)
+{
+    (void)self;
+    uint32_t id = 0;
+    if (argc && JS_ToUint32(ctx, &id, argv[0]) < 0)
+        return JS_EXCEPTION;
+    struct script_run *run = JS_GetContextOpaque(ctx);
+    for (unsigned i = 0; id && i < TIMER_CAPACITY; ++i) {
+        struct script_timer *timer = &run->timers[i];
+        if (timer->id == id) {
+            JS_FreeValue(ctx, timer->callback);
+            timer->id = 0;
+            break;
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+static void clear_all_timers(struct script_run *run)
+{
+    for (unsigned i = 0; i < TIMER_CAPACITY; ++i)
+        if (run->timers[i].id)
+            JS_FreeValue(run->context, run->timers[i].callback);
+}
+
 static struct script_run *run_scripts(lxb_html_document_t *document, browser_resource_loader load,
                                       void *context, bool live)
 {
@@ -404,6 +466,12 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     for (int i = 0; i < (int)(sizeof(names) / sizeof(*names)); ++i)
         JS_SetPropertyStr(ctx, global, names[i],
                           JS_NewCFunctionMagic(ctx, dom_access, names[i], 3, JS_CFUNC_generic_magic, i));
+    JS_SetPropertyStr(ctx, global, "setTimeout",
+                      JS_NewCFunctionMagic(ctx, schedule_timer, "setTimeout", 2, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "setInterval",
+                      JS_NewCFunctionMagic(ctx, schedule_timer, "setInterval", 2, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, global, "clearTimeout", JS_NewCFunction(ctx, clear_timer, "clearTimeout", 1));
+    JS_SetPropertyStr(ctx, global, "clearInterval", JS_NewCFunction(ctx, clear_timer, "clearInterval", 1));
     JS_FreeValue(ctx, global);
 
     static const char setup[] =
@@ -486,6 +554,10 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "      set hidden(value){setHidden(key,selector,!!value);}};"
         "  }"
         "  globalThis.window=globalThis;"
+        "  for(const name of ['setTimeout','setInterval']){"
+        "    const schedule=globalThis[name];"
+        "    globalThis[name]=(fn,delay,...args)=>schedule("
+        "      typeof fn==='function'&&args.length?()=>fn.apply(globalThis,args):fn,delay);}"
         "  globalThis.document={getElementById:id=>node(id,false),querySelector:key=>node(key,true),"
         "    addEventListener:(type,fn)=>{if(type==='DOMContentLoaded'&&typeof fn==='function'&&ready.length<32)ready.push(fn);}};"
         "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr'])delete globalThis[key];"
@@ -539,6 +611,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         return run;
     }
     JS_FreeValue(ctx, ready);
+    clear_all_timers(run);
     JS_FreeContext(ctx);
     JS_FreeRuntime(runtime);
     free(run);
@@ -611,11 +684,72 @@ bool browser_script_click(struct script_run *run, const char *id)
     return run->changed;
 }
 
+bool browser_script_timer_due(const struct script_run *run)
+{
+    if (!run)
+        return false;
+    const uint64_t now = now_ms();
+    for (unsigned i = 0; i < TIMER_CAPACITY; ++i)
+        if (run->timers[i].id && run->timers[i].due <= now)
+            return true;
+    return false;
+}
+
+bool browser_script_tick(struct script_run *run)
+{
+    if (!run)
+        return false;
+    JS_UpdateStackTop(run->runtime);
+    const uint64_t now = now_ms();
+    const uint32_t batch_end = run->next_timer;
+    run->deadline = now + 12;
+    run->interrupt_checks = 0;
+    run->dom_calls = DOM_CALL_LIMIT;
+    run->changed = false;
+    JSContext *ctx = run->context;
+    for (unsigned count = 0; count < TIMER_BATCH && !interrupt(ctx, run); ++count) {
+        struct script_timer *next = NULL;
+        for (unsigned i = 0; i < TIMER_CAPACITY; ++i) {
+            struct script_timer *timer = &run->timers[i];
+            if (timer->id && timer->id <= batch_end && timer->due <= now &&
+                (!next || timer->due < next->due ||
+                 (timer->due == next->due && timer->id < next->id)))
+                next = timer;
+        }
+        if (!next)
+            break;
+        JSValue callback = next->callback;
+        if (next->interval) {
+            callback = JS_DupValue(ctx, callback);
+            next->due = now + next->interval;
+        } else {
+            next->id = 0;
+        }
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue result = JS_Call(ctx, callback, global, 0, NULL);
+        if (JS_IsException(result))
+            free_exception(ctx);
+        JS_FreeValue(ctx, result);
+        JS_FreeValue(ctx, global);
+        JS_FreeValue(ctx, callback);
+        for (unsigned i = 0; i < JOB_LIMIT && !interrupt(ctx, run); ++i) {
+            JSContext *job = NULL;
+            int status = JS_ExecutePendingJob(run->runtime, &job);
+            if (status < 0 && job)
+                free_exception(job);
+            if (status <= 0)
+                break;
+        }
+    }
+    return run->changed;
+}
+
 void browser_script_close(struct script_run *run)
 {
     if (!run)
         return;
     JS_UpdateStackTop(run->runtime);
+    clear_all_timers(run);
     JS_FreeValue(run->context, run->dispatch);
     JS_FreeContext(run->context);
     JS_FreeRuntime(run->runtime);

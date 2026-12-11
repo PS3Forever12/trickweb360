@@ -695,6 +695,16 @@ char *live_markup_snapshot(struct live_markup *page, size_t *written)
     return out.text;
 }
 
+bool live_markup_timer_due(const struct live_markup *page)
+{
+    return page && browser_script_timer_due(page->scripts);
+}
+
+bool live_markup_tick(struct live_markup *page)
+{
+    return page && browser_script_tick(page->scripts);
+}
+
 bool live_markup_click(struct live_markup *page, const char *node_id)
 {
     return page && browser_script_click(page->scripts, node_id);

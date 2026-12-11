@@ -47,6 +47,8 @@ char *render_html_scripted_markup(const char *html, size_t length, size_t *writt
 struct live_markup;
 struct live_markup *live_markup_open(const char *html, size_t length, browser_resource_loader load, void *context);
 char *live_markup_snapshot(struct live_markup *page, size_t *written);
+bool live_markup_timer_due(const struct live_markup *page);
+bool live_markup_tick(struct live_markup *page);
 bool live_markup_click(struct live_markup *page, const char *node_id);
 void live_markup_close(struct live_markup *page);
 

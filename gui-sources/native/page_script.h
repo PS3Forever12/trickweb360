@@ -8,5 +8,7 @@ void browser_run_scripts(lxb_html_document_t *document, browser_resource_loader 
 struct script_run;
 struct script_run *browser_script_start(lxb_html_document_t *document, browser_resource_loader load, void *context);
 bool browser_script_click(struct script_run *run, const char *id);
+bool browser_script_timer_due(const struct script_run *run);
+bool browser_script_tick(struct script_run *run);
 void browser_script_close(struct script_run *run);
 #endif

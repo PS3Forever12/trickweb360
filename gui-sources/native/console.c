@@ -140,6 +140,7 @@ struct navigation {
     unsigned prepass_images;
     struct live_markup *live;
     char live_event[16];
+    bool live_timer;
 #endif
 #ifdef XB360_VIDEO
     struct browser_video *video;
@@ -675,11 +676,15 @@ static void *navigate(void *context)
     struct navigation *nav = context;
     nav->requested = false;
 #ifdef XB360_LAYOUT
-    if (nav->live_event[0]) {
-        if (live_markup_click(nav->live, nav->live_event)) {
-            bool external = strncmp(nav->url, "about:", 6) != 0;
+    if (nav->live_event[0] || nav->live_timer) {
+        const bool timer = nav->live_timer;
+        nav->live_timer = false;
+        const bool changed = timer ? live_markup_tick(nav->live) :
+                                     live_markup_click(nav->live, nav->live_event);
+        if (changed) {
+            const bool external = strncmp(nav->url, "about:", 6) != 0;
             if (snapshot_layout(nav, external ? nav->effective_url : nav->url, external))
-                xsdk_log_write("Live DOM: click repainted the current document");
+                xsdk_log_write("Live DOM: %s repainted the current document", timer ? "timer" : "click");
         }
         nav->live_event[0] = 0;
         goto done;
@@ -2123,6 +2128,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
     bool system_keyboard = !mode.is_interlaced && width >= 852 && height >= 480;
     char entry[BROWSER_URL_BYTES] = {0};
     bool form_entry = false;
+#ifdef XB360_LAYOUT
+    uint64_t next_timer_poll = 0;
+#endif
     struct browser_pointer pointer = {(int)width / 2, (int)height / 2, false};
     bool pointer_aimed = false;
     index_page(&scroll, nav->result, columns);
@@ -2869,6 +2877,26 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                     scroll.top = scroll.top + rows < max_top ? scroll.top + rows : max_top;
             }
         }
+#ifdef XB360_LAYOUT
+        if (!working && !submit && !ui_handled && !pressed &&
+            panel == PAGE && screen == SCREEN_BROWSER && nav->live) {
+            const uint64_t now = monotonic_ms();
+            if (now >= next_timer_poll) {
+                next_timer_poll = now + 50;
+                if (live_markup_timer_due(nav->live)) {
+                    nav->live_timer = true;
+                    atomic_store(&nav->cancel, false);
+                    atomic_store(&layout_abort, false);
+                    atomic_store(&nav->done, false);
+                    pending = COMMAND_COUNT;
+                    working = start_navigation(&worker, nav);
+                    if (!working)
+                        nav->live_timer = false;
+                }
+            }
+        }
+#endif
+
 
 #ifdef XB360_VIDEO
         if (!working && screen == SCREEN_BROWSER) {
