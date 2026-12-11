@@ -2,6 +2,7 @@
 #include "renderer.h"
 #include "charset.h"
 #include "gate.h"
+#include "certificates.h"
 
 #include <ctype.h>
 #ifdef XB360_VIDEO
@@ -72,7 +73,7 @@ void transport_stop(void)
 
 enum { MAX_BODY = 8 * 1024 * 1024 };
 
-enum request_kind { REQUEST_PAGE, REQUEST_BROWSER, REQUEST_CA, REQUEST_RESOURCE, REQUEST_CSS,
+enum request_kind { REQUEST_PAGE, REQUEST_BROWSER, REQUEST_FETCH, REQUEST_CA, REQUEST_RESOURCE, REQUEST_CSS,
                    REQUEST_IMAGE, REQUEST_GATE_INIT, REQUEST_GATE_CHALLENGE };
 
 struct response_body {
@@ -402,6 +403,7 @@ static const char *accept_header(enum request_kind kind)
     case REQUEST_CSS:
         return "Accept: text/css,*/*;q=0.1";
     case REQUEST_RESOURCE:
+    case REQUEST_FETCH:
         return "Accept: */*";
     case REQUEST_GATE_INIT:
         return "Accept: application/json";
@@ -623,6 +625,74 @@ int transport_web_request(const char *url, const char *ca_file,
 int fetch_page(const char *url, const char *ca_file, struct page *page, char *error, size_t error_size)
 {
     return fetch(url, ca_file, NULL, REQUEST_PAGE, page, error, error_size, NULL) != CURLE_OK;
+}
+
+/* Test99: HTTP для JS fetch(). Отдельная точка входа, но тот же configure_easy,
+ * поэтому CA, cookie-share (с блокировками), HTTP/2 и редиректы — общие с навигацией.
+ * Тело ограничено 4 МБ: 8 МБ + копия в QuickJS на Xenon дают риск OOM. */
+int transport_fetch_http(const char *url, const char *method, const char *const *headers,
+                         unsigned header_count, const char *body, size_t body_size,
+                         struct page *page, char *error, size_t error_size)
+{
+    *page = (struct page){0};
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        snprintf(error, error_size, "curl_easy_init failed");
+        return 1;
+    }
+    char details[CURL_ERROR_SIZE] = {0};
+    struct response_body response = {.page = page,
+        .limit = 4u * 1024u * 1024u, .allow_video_file = false, .downloaded = NULL};
+    struct curl_slist *request_headers = NULL;
+    CURLcode status = configure_easy(curl, url, browser_ca_file(), REQUEST_FETCH, page, &response,
+                                     details, &request_headers);
+    if (status == CURLE_OK) {
+        for (unsigned i = 0; i < header_count; ++i)
+            request_headers = curl_slist_append(request_headers, headers[i]);
+        if (request_headers)
+            status = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request_headers);
+    }
+    bool has_method = method && method[0] && strcmp(method, "GET") != 0;
+    if (status == CURLE_OK && has_method) {
+        if (!strcmp(method, "POST") || body) {
+            status = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body ? body : "");
+            if (status == CURLE_OK)
+                status = curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body_size);
+            if (status == CURLE_OK && strcmp(method, "POST") != 0)
+                status = curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+        } else {
+            status = curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+        }
+    }
+    if (status == CURLE_OK)
+        status = curl_easy_perform(curl);
+    if (status == CURLE_OK)
+        status = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &page->status);
+    if (status == CURLE_OK) {
+        char *effective = NULL;
+        status = curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective);
+        if (effective && strlen(effective) < sizeof(page->effective_url))
+            strcpy(page->effective_url, effective);
+    }
+    if (status == CURLE_OK) {
+        char *type = NULL;
+        if (curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &type) == CURLE_OK && type) {
+            size_t length = strcspn(type, "; ");
+            if (length < sizeof(page->media_type)) {
+                memcpy(page->media_type, type, length);
+                page->media_type[length] = 0;
+            }
+        }
+    }
+    curl_slist_free_all(request_headers);
+    curl_easy_cleanup(curl);
+    if (status != CURLE_OK) {
+        snprintf(error, error_size, "curl %d: %s", (int)status,
+                 response.failure ? response.failure : (*details ? details : curl_easy_strerror(status)));
+        free_page(page);
+        return 1;
+    }
+    return 0;
 }
 
 static bool add_www(const char *url, char *out, size_t capacity)

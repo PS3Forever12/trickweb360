@@ -47,6 +47,11 @@ int transport_web_request(const char *url, const char *ca_file,
                           const struct web_request *request, struct page *page,
                           char *error, size_t error_size);
 int fetch_page(const char *url, const char *ca_file, struct page *page, char *error, size_t error_size);
+/* Test99: HTTP-вход для JS fetch(). Общий curl-путь с fetch_page: те же CA,
+ * cookie-share, HTTP/2, редиректы, лимит тела 4 МБ. Возврат 0 — успех. */
+int transport_fetch_http(const char *url, const char *method, const char *const *headers,
+                         unsigned header_count, const char *body, size_t body_size,
+                         struct page *page, char *error, size_t error_size);
 int fetch_browser_page(char *url, size_t url_capacity, bool try_www, const char *ca_file,
                        struct page *page, char *error, size_t error_size, atomic_size_t *downloaded);
 int fetch_ca_bundle(const char *bootstrap_ca, struct page *page, char *error, size_t error_size);

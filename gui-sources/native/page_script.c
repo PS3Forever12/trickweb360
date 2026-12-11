@@ -9,6 +9,8 @@
 #include <time.h>
 
 #include "quickjs.h"
+#include "fetch.h"
+#include <xsdk/log.h>
 #include <lexbor/css/css.h>
 #include <lexbor/selectors/selectors.h>
 #include <lexbor/dom/interfaces/character_data.h>
@@ -296,9 +298,40 @@ static int script_type(lxb_dom_node_t *node)
     return -1;
 }
 
-static void free_exception(JSContext *ctx)
+/* Test99: console.log больше не заглушка — пишет в default.log строкой "js: ...".
+ * Без этого проверить fetch end-to-end на консоли нечем. */
+void browser_js_log(const char *text)
 {
-    JSValue error = JS_GetException(ctx);
+    if (!text)
+        return;
+    char line[220];
+    size_t n = strlen(text);
+    if (n > sizeof(line) - 1)
+        n = sizeof(line) - 1;
+    for (size_t i = 0; i < n; ++i)
+        line[i] = (text[i] == '\n' || text[i] == '\r' || text[i] == '\t') ? ' ' : text[i];
+    line[n] = 0;
+    xsdk_log_write("js: %s", line);
+}
+
+static JSValue js_console_log(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv)
+{
+    (void)self;
+    if (argc < 1)
+        return JS_UNDEFINED;
+    size_t length = 0;
+    const char *text = JS_ToCStringLen(ctx, &length, argv[0]);
+    if (!text) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_UNDEFINED;
+    }
+    browser_js_log(text);
+    JS_FreeCString(ctx, text);
+    return JS_UNDEFINED;
+}
+
+static void free_exception(JSContext *ctx)
+{    JSValue error = JS_GetException(ctx);
     JS_FreeValue(ctx, error);
 }
 
@@ -461,6 +494,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     JS_SetGCThreshold(runtime, 256 * 1024);
     run->context = ctx;
     JS_SetContextOpaque(ctx, run);
+    fetch_register(ctx, runtime);
     JSValue global = JS_GetGlobalObject(ctx);
     const char *const names[] = {"__has", "__text", "__setText", "__hidden", "__setHidden", "__class", "__setClass", "__nodeId", "__style", "__setStyle", "__getAttr", "__setAttr", "__removeAttr"};
     for (int i = 0; i < (int)(sizeof(names) / sizeof(*names)); ++i)
@@ -472,14 +506,15 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
                       JS_NewCFunctionMagic(ctx, schedule_timer, "setInterval", 2, JS_CFUNC_generic_magic, 1));
     JS_SetPropertyStr(ctx, global, "clearTimeout", JS_NewCFunction(ctx, clear_timer, "clearTimeout", 1));
     JS_SetPropertyStr(ctx, global, "clearInterval", JS_NewCFunction(ctx, clear_timer, "clearInterval", 1));
+    JS_SetPropertyStr(ctx, global, "__log", JS_NewCFunction(ctx, js_console_log, "__log", 1));
     JS_FreeValue(ctx, global);
 
     static const char setup[] =
         "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle,getAttr,setAttr,removeAttr){"
+        "  const log=typeof __log==='function'?__log:function(){};"
         "  if(typeof console==='undefined'){"
-        "    globalThis.console={log:function(){},warn:function(){},error:function(){},"
-        "      info:function(){},debug:function(){},trace:function(){}};"
-        "  }"
+        "    globalThis.console={log:log,warn:log,error:log,info:log,debug:log,trace:log};"
+        "  }else{console.log=log;}"
         "  const ready=[], listeners=[];"
         "  function declarations(css){"
         "    const out=[];let start=0,colon=-1,quote='',depth=0;"
@@ -560,7 +595,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "      typeof fn==='function'&&args.length?()=>fn.apply(globalThis,args):fn,delay);}"
         "  globalThis.document={getElementById:id=>node(id,false),querySelector:key=>node(key,true),"
         "    addEventListener:(type,fn)=>{if(type==='DOMContentLoaded'&&typeof fn==='function'&&ready.length<32)ready.push(fn);}};"
-        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr'])delete globalThis[key];"
+        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr','__log'])delete globalThis[key];"
         "  return path=>{if(path===undefined){for(const fn of ready)fn.call(document,{type:'DOMContentLoaded'});return;}"
         "    const byId=id=>node('[data-xbw-node=\"'+id+'\"]',true);"
         "    let stopped=false,immediate=false;"
@@ -577,6 +612,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "        if(immediate)break;}"
         "      if(stopped)break;}}finally{event.currentTarget=null;}};"
         "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle,__getAttr,__setAttr,__removeAttr);";
+    fetch_note_js_busy(1);
     JSValue ready = JS_Eval(ctx, setup, sizeof(setup) - 1, "<dom>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(ready)) {
         free_exception(ctx);
@@ -605,6 +641,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
                 break;
         }
     }
+    fetch_note_js_busy(0);
     free(source);
     if (live && !JS_IsException(ready)) {
         run->dispatch = ready;
@@ -668,6 +705,7 @@ bool browser_script_click(struct script_run *run, const char *id)
             return false;
         }
     }
+    fetch_note_js_busy(1);
     JSValue result = JS_Call(run->context, run->dispatch, JS_UNDEFINED, 1, &argument);
     if (JS_IsException(result))
         free_exception(run->context);
@@ -681,6 +719,7 @@ bool browser_script_click(struct script_run *run, const char *id)
         if (status <= 0)
             break;
     }
+    fetch_note_js_busy(0);
     return run->changed;
 }
 
@@ -750,6 +789,7 @@ void browser_script_close(struct script_run *run)
         return;
     JS_UpdateStackTop(run->runtime);
     clear_all_timers(run);
+    fetch_unregister();
     JS_FreeValue(run->context, run->dispatch);
     JS_FreeContext(run->context);
     JS_FreeRuntime(run->runtime);

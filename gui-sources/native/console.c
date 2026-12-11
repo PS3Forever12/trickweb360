@@ -23,6 +23,9 @@
 #include "transport.h"
 #include "renderer.h"
 #include "certificates.h"
+#ifdef XB360_QUICKJS
+#include "fetch.h"
+#endif
 
 #include <stdbool.h>
 #include <curl/curl.h>
@@ -529,6 +532,10 @@ static bool refetch_page(char *address, size_t capacity, bool try_www, struct pa
                          char *error, size_t error_size, struct navigation *nav, const char *why)
 {
     xsdk_log_write("%s url=%s", why, address);
+#ifdef XB360_QUICKJS
+    /* Новая навигация: pending fetch() прошлой страницы не должны дожить до неё. */
+    fetch_cancel_all("navigation");
+#endif
     free_page(page);
     if (fetch_browser_page(address, capacity, try_www, browser_ca_file(), page, error, error_size,
                            &nav->downloaded)) {
@@ -3169,6 +3176,12 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
         draw_pointer(&pointer, width, height);
         if (monotonic_ms() < page_hint_until)
             hud_text(PAGE_MARGIN, (int32_t)height - PAGE_FOOTER - 18, 1, 0xFFFFDE77, page_hint);
+#ifdef XB360_QUICKJS
+        /* Патч 1/5: только когда навигационный поток уже не выполняет JS
+         * (run_scripts/click держат fetch_note_js_busy(1)). */
+        if (!working)
+            fetch_poll();
+#endif
         xsdk_gpu_resolve(address, width, height, 0xFF101722);
 #ifdef XB360_VIDEO
 #ifdef XB360_VIDEO_GPU_YUV

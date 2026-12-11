@@ -44,6 +44,18 @@ extern "C" {
 }
 
 #include "htmlayout/htmlayout_c.h"
+
+/* Origin (Test98) вызывает hl_document_hit_test_viewport из форка htmlayout,
+ * которого нет в закреплённом upstream 69c24c9. Пока форк не синхронизирован,
+ * временный шим: hit-test без поправки на scroll — клик по прокрученной
+ * странице может уехать. Убрать, когда htmlayout обновится. */
+static hl_node *hl_document_hit_test_viewport(hl_document *doc, float x, float y,
+                                              float pad, float scroll)
+{
+    (void)pad;
+    (void)scroll;
+    return hl_document_hit_test(doc, x, y);
+}
 #ifdef XB360_HARFBUZZ
 #include <hb.h>
 #include <hb-ot.h>

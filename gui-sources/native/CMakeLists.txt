@@ -121,6 +121,8 @@ if(COMMAND xsdk_add_xex)
         target_compile_definitions(xb360_quickjs PRIVATE _GNU_SOURCE __STDC_NO_ATOMICS__=1)
         target_compile_options(xb360_quickjs PRIVATE -Os)
         target_sources(TrickWeb360 PRIVATE page_script.c)
+        target_sources(TrickWeb360 PRIVATE fetch.c)
+        target_compile_definitions(TrickWeb360 PRIVATE XB360_QUICKJS=1)
         target_sources(TrickWeb360 PRIVATE html_preprocess.c)
         target_link_libraries(TrickWeb360 PRIVATE xb360_quickjs)
 
