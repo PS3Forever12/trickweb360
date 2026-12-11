@@ -741,8 +741,10 @@ static void *navigate(void *context)
             "el('form').onsubmit=e=>{e.preventDefault();report('submit canceled',e.defaultPrevented);};"
             "</script>";
         nav->live = live_markup_open(html, sizeof(html) - 1, NULL, NULL, NULL);
-        if (!nav->live || !snapshot_layout(nav, nav->url, false))
-            snprintf(nav->result, sizeof(nav->result), "Event test unavailable. Keep reader.ttf beside the XEX.");
+        if (!nav->live)
+            snprintf(nav->result, sizeof(nav->result), "Event test: JavaScript initialization failed. See script: lines in the log.");
+        else if (!snapshot_layout(nav, nav->url, false))
+            snprintf(nav->result, sizeof(nav->result), "Event test: layout initialization failed. See layout: and fonts: lines in the log.");
         else
             snprintf(nav->result, sizeof(nav->result), "Event test ready.");
         goto report;

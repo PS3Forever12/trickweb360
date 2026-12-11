@@ -13,6 +13,28 @@
 #include <strings.h>
 #include <time.h>
 
+#ifdef __XSDK__
+#include <unistd.h>
+#include "xsdk/log.h"
+
+static int xbox_script_random(void *opaque, uint8_t *buffer, size_t length)
+{
+    (void)opaque;
+    while (length) {
+        const size_t step = length > 256 ? 256 : length;
+        if (getentropy(buffer, step))
+            return -1;
+        buffer += step;
+        length -= step;
+    }
+    return 0;
+}
+#define SCRIPT_LOG(message) xsdk_log_write("script: %s", message)
+#else
+#define SCRIPT_LOG(message) ((void)0)
+#endif
+
+
 #include "quickjs.h"
 #include <lexbor/css/css.h>
 #include <lexbor/selectors/selectors.h>
@@ -572,8 +594,17 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     run->started = now_ms();
     run->deadline = run->started + TIME_LIMIT_MS;
     run->dom_calls = DOM_CALL_LIMIT;
-    JSRuntime *runtime = JS_NewRuntime2(&memory, run);
+    const JSRuntimeOptions options = {
+        .version = JS_RUNTIME_OPTIONS_VERSION,
+        .malloc_functions = &memory,
+        .malloc_opaque = run,
+#ifdef __XSDK__
+        .random_bytes = xbox_script_random,
+#endif
+    };
+    JSRuntime *runtime = JS_NewRuntime3(&options);
     if (!runtime) {
+        SCRIPT_LOG("QuickJS runtime initialization failed");
         free(run);
         free(source);
         return NULL;
@@ -584,6 +615,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     JS_SetCanBlock(runtime, false);
     JSContext *ctx = JS_NewContext(runtime);
     if (!ctx) {
+        SCRIPT_LOG("QuickJS context initialization failed");
         JS_FreeRuntime(runtime);
         free(run);
         free(source);
@@ -710,6 +742,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     }
     JSValue ready = JS_Eval(ctx, setup, sizeof(setup) - 1, "<dom>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(ready)) {
+        SCRIPT_LOG("DOM bootstrap failed");
         free_exception(ctx);
     } else {
         run->dispatch = ready;
@@ -744,8 +777,10 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         }
     }
     free(source);
-    if (live && !JS_IsException(ready))
+    if (live && !JS_IsException(ready)) {
+        SCRIPT_LOG("QuickJS runtime and DOM initialized");
         return run;
+    }
     JS_FreeValue(ctx, ready);
     script_fetch_close(run->fetch);
     clear_all_timers(run);
