@@ -148,6 +148,7 @@ struct navigation {
     struct live_markup *live;
     char live_event[16];
     bool live_timer;
+    bool live_form_change;
 #ifdef XB360_LAYOUT_HTMLAYOUT
     struct form_submission pending_form;
 #endif
@@ -694,12 +695,15 @@ static void *navigate(void *context)
     if (nav->live_event[0] || nav->live_timer) {
         const bool timer = nav->live_timer;
         nav->live_timer = false;
-        const bool changed = timer ? live_markup_tick(nav->live) :
+        const bool form_change = nav->live_form_change;
+        nav->live_form_change = false;
+        const bool changed = form_change ? live_markup_form_changed(nav->live, nav->live_event) :
+                             timer ? live_markup_tick(nav->live) :
                                      live_markup_click(nav->live, nav->live_event);
         if (changed) {
             const bool external = strncmp(nav->url, "about:", 6) != 0;
             if (snapshot_layout(nav, external ? nav->effective_url : nav->url, external))
-                xsdk_log_write("Live DOM: %s repainted the current document", timer ? "timer" : "click");
+                xsdk_log_write("Live DOM: %s repainted the current document", form_change ? "form change" : timer ? "timer" : "click");
         }
         nav->live_event[0] = 0;
         goto done;
@@ -2186,6 +2190,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 nav->requested = false;
 #ifdef XB360_LAYOUT
                 nav->live_event[0] = 0;
+                nav->live_form_change = false;
 #endif
                 site_pending = false;
                 working = false;
@@ -2464,8 +2469,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             if (editing_control && (pressed & (INPUT_GAMEPAD_START | INPUT_GAMEPAD_BACK))) {
                 if ((pressed & INPUT_GAMEPAD_START) && form_control_set_value(editing_control, entry)) {
                     const char *id = form_control_node_id(editing_control);
-                    if (nav->live && id)
-                        live_markup_set_form_value(nav->live, id, entry);
+                    if (id && live_markup_set_form_value(nav->live, id, entry)) {
+                        snprintf(nav->live_event, sizeof(nav->live_event), "%s", id);
+                        nav->live_form_change = true;
+                    }
+                    xsdk_log_write("input: committed form field");
                     browser_layout_repaint_form(nav->layout, &nav->image);
                 }
                 memset(entry, 0, sizeof(entry));
@@ -2608,11 +2616,18 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                     page_hint_until = monotonic_ms() + 2500;
                                 }
                             } else if (kind == FORM_CONTROL_CHECKBOX || kind == FORM_CONTROL_RADIO ||
-                                       kind == FORM_CONTROL_SELECT) {
+                                       kind == FORM_CONTROL_SELECT || kind == FORM_CONTROL_OPTION) {
                                 if (form_control_activate(control)) {
                                     const char *id = form_control_node_id(control);
-                                    if (nav->live && id)
-                                        live_markup_activate_form_control(nav->live, id);
+                                    if (id && live_markup_activate_form_control(nav->live, id)) {
+                                        lxb_dom_node_t *event_target = kind == FORM_CONTROL_OPTION ?
+                                            form_option_select(control) : control;
+                                        const char *event_id = form_control_node_id(event_target);
+                                        if (event_id)
+                                            snprintf(nav->live_event, sizeof(nav->live_event), "%s", event_id);
+                                        nav->live_form_change = nav->live_event[0] != 0;
+                                    }
+                                    xsdk_log_write("input: activated form control kind=%d", kind);
                                     browser_layout_repaint_form(nav->layout, &nav->image);
                                     if (kind == FORM_CONTROL_SELECT) {
                                         snprintf(page_hint, sizeof(page_hint), "A selects the next option");
@@ -2929,6 +2944,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
 #endif
 #ifdef XB360_LAYOUT
                 nav->live_event[0] = 0;
+                nav->live_form_change = false;
 #endif
                 snprintf(nav->result, sizeof(nav->result), "Could not start navigation.");
                 nav->links.count = 0;
@@ -2967,13 +2983,13 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             }
         }
 #ifdef XB360_LAYOUT
-        if (!working && !submit && !ui_handled && !pressed &&
+        if (!working && !submit && !ui_handled && (!pressed || nav->live_form_change) &&
             panel == PAGE && screen == SCREEN_BROWSER && nav->live) {
             const uint64_t now = monotonic_ms();
-            if (now >= next_timer_poll) {
+            if (nav->live_form_change || now >= next_timer_poll) {
                 next_timer_poll = now + 50;
-                if (live_markup_timer_due(nav->live)) {
-                    nav->live_timer = true;
+                if (nav->live_form_change || live_markup_timer_due(nav->live)) {
+                    nav->live_timer = !nav->live_form_change;
                     atomic_store(&nav->cancel, false);
                     atomic_store(&layout_abort, false);
                     atomic_store(&nav->done, false);

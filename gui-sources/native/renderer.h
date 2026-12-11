@@ -51,6 +51,7 @@ bool live_markup_timer_due(const struct live_markup *page);
 bool live_markup_tick(struct live_markup *page);
 bool live_markup_activate_form_control(struct live_markup *page, const char *node_id);
 bool live_markup_set_form_value(struct live_markup *page, const char *node_id, const char *value);
+bool live_markup_form_changed(struct live_markup *page, const char *node_id);
 bool live_markup_click(struct live_markup *page, const char *node_id);
 void live_markup_close(struct live_markup *page);
 

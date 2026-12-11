@@ -14,10 +14,11 @@ struct form_submission {
 };
 
 enum form_control_kind { FORM_CONTROL_NONE, FORM_CONTROL_TEXT, FORM_CONTROL_PASSWORD, FORM_CONTROL_SUBMIT,
-                         FORM_CONTROL_CHECKBOX, FORM_CONTROL_RADIO, FORM_CONTROL_SELECT };
+                         FORM_CONTROL_CHECKBOX, FORM_CONTROL_RADIO, FORM_CONTROL_SELECT, FORM_CONTROL_OPTION };
 enum form_control_kind form_control_kind(lxb_dom_node_t *node);
 const char *form_control_node_id(lxb_dom_node_t *node);
 bool form_control_activate(lxb_dom_node_t *node);
+lxb_dom_node_t *form_option_select(lxb_dom_node_t *option);
 lxb_dom_node_t *form_selected_option(lxb_dom_node_t *select);
 bool form_control_set_value(lxb_dom_node_t *node, const char *value);
 bool form_submission_from_button(lxb_dom_node_t *submitter, const char *document_url,

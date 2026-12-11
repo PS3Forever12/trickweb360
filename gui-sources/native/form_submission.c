@@ -88,8 +88,25 @@ static bool same(const char *text, const char *expected)
     return text && !strcasecmp(text, expected);
 }
 
+static bool enabled_option(lxb_dom_node_t *node);
+
+lxb_dom_node_t *form_option_select(lxb_dom_node_t *option)
+{
+    if (!tag(option, LXB_TAG_OPTION))
+        return NULL;
+    lxb_dom_node_t *select = option->parent;
+    if (tag(select, LXB_TAG_OPTGROUP))
+        select = select->parent;
+    return tag(select, LXB_TAG_SELECT) ? select : NULL;
+}
+
 enum form_control_kind form_control_kind(lxb_dom_node_t *node)
 {
+    if (tag(node, LXB_TAG_OPTION)) {
+        lxb_dom_node_t *select = form_option_select(node);
+        return select && has_attr(select, "multiple") && !disabled(select) && enabled_option(node)
+               ? FORM_CONTROL_OPTION : FORM_CONTROL_NONE;
+    }
     if ((!tag(node, LXB_TAG_INPUT) && !tag(node, LXB_TAG_TEXTAREA) && !tag(node, LXB_TAG_BUTTON) &&
          !tag(node, LXB_TAG_SELECT)) ||
         disabled(node))
@@ -123,16 +140,18 @@ static bool enabled_option(lxb_dom_node_t *node)
 
 lxb_dom_node_t *form_selected_option(lxb_dom_node_t *select)
 {
-    if (!tag(select, LXB_TAG_SELECT) || has_attr(select, "multiple"))
+    if (!tag(select, LXB_TAG_SELECT))
         return NULL;
     lxb_dom_node_t *first = NULL, *selected = NULL;
     for (lxb_dom_node_t *node = select->first_child; node; node = next_in(node, select)) {
         if (tag(node, LXB_TAG_OPTION) && has_attr(node, "selected"))
             selected = node;
+        if (selected && has_attr(select, "multiple"))
+            return selected;
         if (!first && enabled_option(node))
             first = node;
     }
-    return selected ? selected : first;
+    return selected ? selected : has_attr(select, "multiple") ? NULL : first;
 }
 
 static bool set_boolean(lxb_dom_node_t *node, const char *name, bool value)
@@ -151,7 +170,11 @@ bool form_control_activate(lxb_dom_node_t *node)
     const enum form_control_kind kind = form_control_kind(node);
     if (kind == FORM_CONTROL_CHECKBOX)
         return set_boolean(node, "checked", !has_attr(node, "checked"));
+    if (kind == FORM_CONTROL_OPTION)
+        return set_boolean(node, "selected", !has_attr(node, "selected"));
     if (kind == FORM_CONTROL_RADIO) {
+        if (has_attr(node, "checked"))
+            return false;
         lxb_dom_node_t *root = node;
         while (root->parent)
             root = root->parent;
@@ -188,7 +211,7 @@ bool form_control_activate(lxb_dom_node_t *node)
     }
     if (!next)
         next = first;
-    if (!next || !set_boolean(next, "selected", true))
+    if (!next || next == current || !set_boolean(next, "selected", true))
         return false;
     for (lxb_dom_node_t *p = node->first_child; p; p = next_in(p, node))
         if (p != next && tag(p, LXB_TAG_OPTION) && has_attr(p, "selected"))

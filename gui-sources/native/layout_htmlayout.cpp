@@ -960,7 +960,8 @@ struct engine {
                 } else if (tag == "textarea") {
                     hl_node_set_intrinsic_size(n, aw > 0 ? aw : 180.0f, ah > 0 ? ah : 60.0f);
                 } else if (tag == "select") {
-                    hl_node_set_intrinsic_size(n, aw > 0 ? aw : 140.0f, ah > 0 ? ah : 24.0f);
+                    if (!has("multiple"))
+                        hl_node_set_intrinsic_size(n, aw > 0 ? aw : 140.0f, ah > 0 ? ah : 24.0f);
                 } else if (!src.empty()) {
                     const clock::time_point image_started = clock::now();
                     int index = load_picture(src, next_base);
@@ -1406,12 +1407,20 @@ struct engine {
         }
 
         const auto *control = static_cast<const node_ref *>(hl_node_get_userdata(n));
+        if (!hidden && control && control->tag == "option" &&
+            lxb_dom_element_has_attribute(lxb_dom_interface_element(control->dom),
+                reinterpret_cast<const lxb_char_t *>("selected"), 8)) {
+            push_rect(n, abs_x, abs_y, c.width, c.height,
+                      0x403B82F6u, child_clip, next_layer, fixed_subtree);
+        }
         if (!hidden && control && (control->tag == "input" || control->tag == "textarea" ||
             control->tag == "select") && c.width > 0 && c.height > 0) {
             const bool textarea = control->tag == "textarea";
             const std::string type = textarea ? "" : attribute(control->dom, "type");
             const bool button = type == "submit" || type == "reset" || type == "button";
-            const bool select = control->tag == "select";
+            const bool select = control->tag == "select" &&
+                !lxb_dom_element_has_attribute(lxb_dom_interface_element(control->dom),
+                    reinterpret_cast<const lxb_char_t *>("multiple"), 8);
             if ((type == "checkbox" || type == "radio") &&
                 lxb_dom_element_has_attribute(lxb_dom_interface_element(control->dom),
                     reinterpret_cast<const lxb_char_t *>("checked"), 7)) {
@@ -1419,7 +1428,7 @@ struct engine {
                 push_rect(n, abs_x + (c.width - mark) * 0.5f, abs_y + (c.height - mark) * 0.5f,
                           mark, mark, text.color, child_clip, next_layer, fixed_subtree);
             }
-            if (button || select || type.empty() || type == "text" || type == "search" ||
+            if (button || select || (type.empty() && control->tag != "select") || type == "text" || type == "search" ||
                 type == "email" || type == "url" || type == "tel" || type == "password" ||
                 type == "number") {
                 std::string label;
@@ -1875,6 +1884,9 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         e->doc = hl_document_create();
         if (!e->doc) { lxb_html_document_destroy(e->dom); e->dom = nullptr; delete e; return nullptr; }
         hl_document_add_ua_stylesheet(e->doc);
+        hl_document_add_stylesheet(e->doc,
+            "select[multiple] { display: inline-block; }"
+            "select[multiple] option, select[multiple] optgroup { display: block; }");
 
         const clock::time_point tree_started = clock::now();
         e->build_tree(nullptr, lxb_dom_interface_node(e->dom), e->base);
@@ -2189,7 +2201,7 @@ extern "C" lxb_dom_node_t *browser_layout_form_node(struct browser_layout *layou
     hl_node *hit = hl_document_hit_test_viewport(e->doc, x / scale, y / scale, 0.0f, e->scroll / scale);
     for (hl_node *node = hit; node; node = hl_node_parent(node)) {
         const auto *ref = static_cast<const node_ref *>(hl_node_get_userdata(node));
-        if (ref && (ref->tag == "input" || ref->tag == "textarea" || ref->tag == "button" || ref->tag == "select"))
+        if (ref && (ref->tag == "input" || ref->tag == "textarea" || ref->tag == "button" || ref->tag == "select" || ref->tag == "option"))
             return ref->dom;
     }
     return nullptr;

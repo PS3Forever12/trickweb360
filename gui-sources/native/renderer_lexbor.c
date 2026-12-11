@@ -729,6 +729,11 @@ bool live_markup_set_form_value(struct live_markup *page, const char *node_id, c
     return form_control_set_value(live_control(page, node_id), value);
 }
 
+bool live_markup_form_changed(struct live_markup *page, const char *node_id)
+{
+    return page && browser_script_form_changed(page->scripts, node_id);
+}
+
 bool live_markup_click(struct live_markup *page, const char *node_id)
 {
     return page && browser_script_click(page->scripts, node_id);
