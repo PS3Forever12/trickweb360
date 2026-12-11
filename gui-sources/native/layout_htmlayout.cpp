@@ -1101,7 +1101,7 @@ struct engine {
     }
 
     void collect(hl_node *n, const float *clip, int layer, unsigned depth, float pox, float poy,
-                 const text_ctx &inherited, float cbx, float cby)
+                 const text_ctx &inherited, bool fixed_subtree, bool fixed_containing_block)
     {
         if (!n || depth > 200 || items.size() > 120000)
             return;
@@ -1112,28 +1112,35 @@ struct engine {
         }
         const hl_rect &c = box.content_rect;
 
-        /* CSS: у absolute/fixed бокс отсчитан от контейнирующего блока (ближайший
-         * позиционированный предок либо вьюпорт), а не от DOM-родителя. Без этого
-         * вики-табы и шапки наезжают стопкой в одну точку. */
+        // htmlayout stores every content box relative to its immediate parent,
+        // including boxes positioned by layoutAbsoluteElements.
         const char *position = style(n, "position");
-        const bool is_absolute = position && std::strstr(position, "absolute");
-        const bool is_fixed = position && std::strstr(position, "fixed");
-        const bool is_relative = position && std::strstr(position, "relative");
-        const bool is_sticky = position && std::strstr(position, "sticky");
-        const float use_ox = is_fixed ? 0.0f : (is_absolute ? cbx : pox);
-        const float use_oy = is_fixed ? 0.0f : (is_absolute ? cby : poy);
-        const float abs_x = use_ox + c.x;
-        const float abs_y = use_oy + c.y;
-        const bool establishes_cb = is_absolute || is_fixed || is_relative || is_sticky;
-        const float next_cbx = establishes_cb ? abs_x : cbx;
-        const float next_cby = establishes_cb ? abs_y : cby;
+        const bool is_absolute = position && !std::strcmp(position, "absolute");
+        const bool is_fixed = position && !std::strcmp(position, "fixed");
+        const bool is_relative = position && !std::strcmp(position, "relative");
+        const bool is_sticky = position && !std::strcmp(position, "sticky");
+        const bool viewport_fixed = is_fixed && !fixed_containing_block;
+        fixed_subtree = fixed_subtree || viewport_fixed;
+        if (viewport_fixed)
+            clip = nullptr;
+        const float abs_x = pox + c.x;
+        const float abs_y = poy + c.y;
+        const auto non_none = [this, n](const char *name) {
+            const char *value = style(n, name);
+            return value && *value && std::strcmp(value, "none");
+        };
+        const char *contain = style(n, "contain");
+        fixed_containing_block = fixed_containing_block || non_none("transform") ||
+            non_none("filter") || (contain && (std::strstr(contain, "paint") ||
+            std::strstr(contain, "layout") || std::strstr(contain, "strict") ||
+            std::strstr(contain, "content")));
 
         if (hl_node_is_text(n)) {
             size_t runs = hl_node_text_run_count(n);
             for (size_t i = 0; i < runs && i < 4096; ++i) {
                 hl_text_run run{};
                 if (hl_node_get_text_run(n, i, &run))
-                    push_text(n, run, pox, poy, clip, layer, inherited);
+                    push_text(n, run, pox, poy, clip, layer, inherited, fixed_subtree);
             }
             return;
         }
@@ -1191,7 +1198,7 @@ struct engine {
             /* фон элемента — по border box (как в CSS) */
             uint32_t background = style_color(n, "background-color", 0x00000000u);
             if (background)
-                push_rect(n, bx, by, bw, bh, background, clip, next_layer, is_fixed);
+                push_rect(n, bx, by, bw, bh, background, clip, next_layer, fixed_subtree);
 
             /* границы: четыре стороны отдельно, стили inset/outset/ridge пока как solid */
             static const char *sides[4] = {"top", "right", "bottom", "left"};
@@ -1205,10 +1212,10 @@ struct engine {
                     continue;
                 std::snprintf(key, sizeof(key), "border-%s-color", sides[s]);
                 uint32_t color = style_color(n, key, 0xFF000000u);
-                if (s == 0) push_rect(n, bx, by, bw, bwd[0], color, clip, next_layer, is_fixed);
-                if (s == 2) push_rect(n, bx, by + bh - bwd[2], bw, bwd[2], color, clip, next_layer, is_fixed);
-                if (s == 3) push_rect(n, bx, by, bwd[3], bh, color, clip, next_layer, is_fixed);
-                if (s == 1) push_rect(n, bx + bw - bwd[1], by, bwd[1], bh, color, clip, next_layer, is_fixed);
+                if (s == 0) push_rect(n, bx, by, bw, bwd[0], color, clip, next_layer, fixed_subtree);
+                if (s == 2) push_rect(n, bx, by + bh - bwd[2], bw, bwd[2], color, clip, next_layer, fixed_subtree);
+                if (s == 3) push_rect(n, bx, by, bwd[3], bh, color, clip, next_layer, fixed_subtree);
+                if (s == 1) push_rect(n, bx + bw - bwd[1], by, bwd[1], bh, color, clip, next_layer, fixed_subtree);
             }
         }
 
@@ -1253,7 +1260,7 @@ struct engine {
             if (!child_clip || clips_intersect(abs_x, abs_y, c.width, c.height,
                                                child_clip[0], child_clip[1], child_clip[2], child_clip[3], image_clip))
                 push_image(it->second, abs_x + (c.width - w) * 0.5f, abs_y + (c.height - h) * 0.5f,
-                           w, h, image_clip, next_layer, is_fixed);
+                           w, h, image_clip, next_layer, fixed_subtree);
         }
 
         const auto *control = static_cast<const node_ref *>(hl_node_get_userdata(n));
@@ -1283,7 +1290,7 @@ struct engine {
                     run.width = c.width;
                     run.text = label.c_str();
                     run.text_len = label.size();
-                    push_text(n, run, abs_x, abs_y, field_clip, next_layer, label_style, is_fixed);
+                    push_text(n, run, abs_x, abs_y, field_clip, next_layer, label_style, fixed_subtree);
                 }
             }
         }
@@ -1292,7 +1299,7 @@ struct engine {
         for (size_t i = 0; i < runs && i < 4096 && !hidden; ++i) {
             hl_text_run run{};
             if (hl_node_get_text_run(n, i, &run))
-                push_text(n, run, abs_x, abs_y, child_clip, next_layer, text, is_fixed);
+                push_text(n, run, abs_x, abs_y, child_clip, next_layer, text, fixed_subtree);
         }
 
         /* высоту документа считает note_depth() в пикселях поверхности */
@@ -1300,7 +1307,7 @@ struct engine {
         for (size_t i = 0; i < hl_node_child_count(n); ++i) {
             hl_node *child = hl_node_child_at(n, i);
             if (child)
-                collect(child, child_clip, next_layer, depth + 1, abs_x, abs_y, text, next_cbx, next_cby);
+                collect(child, child_clip, next_layer, depth + 1, abs_x, abs_y, text, fixed_subtree, fixed_containing_block);
         }
     }
 
@@ -1640,26 +1647,6 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
 
         hl_text_metrics metrics = {cb_measure, cb_line, cb_ascent, e};
         const clock::time_point layout_started = clock::now();
-        const auto scheme_end = e->base.find("://");
-        if (scheme_end != std::string::npos) {
-            const auto host_start = scheme_end + 3;
-            const auto host_end = e->base.find_first_of("/?#", host_start);
-            const auto host = e->base.substr(host_start, host_end - host_start);
-            const std::string suffix = ".wikipedia.org";
-            if (host.size() > suffix.size() &&
-                host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                // Keep the infobox in normal flow until float exclusion works around tables.
-                hl_document_add_stylesheet(e->doc,
-                    ".mw-parser-output table.infobox{float:none!important;"
-                    "margin:1em auto!important;max-width:100%!important}"
-                    ".vector-sticky-header,.vector-column-start,.vector-column-end,"
-                    ".vector-sitenotice-container{display:none!important}"
-                    ".mw-page-container-inner,.mw-content-container,.mw-page-container .mw-body"
-                    "{display:block!important;max-width:none!important;min-width:0!important}"
-                    ".mw-body{margin:0 auto!important;padding:0 24px!important}");
-                log("layout: Wikipedia infobox in normal flow");
-            }
-        }
         const float vp_w = static_cast<float>(e->canvas_width);
         const float vp_h = static_cast<float>(e->canvas_height);
         hl_document_layout(e->doc, vp_w, vp_h, &metrics);
@@ -1688,7 +1675,7 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         const clock::time_point list_started = clock::now();
         float root_clip[4] = {0.0f, 0.0f, 1e6f, 1e6f};
         engine::text_ctx initial;
-        e->collect(hl_document_get_root(e->doc), root_clip, 0, 0, 0.0f, 0.0f, initial, 0.0f, 0.0f);
+        e->collect(hl_document_get_root(e->doc), root_clip, 0, 0, 0.0f, 0.0f, initial, false, false);
         e->apply_fit_scale();               /* сжатие под ширину экрана до сортировки и растера */
         e->sort_items();
         log("layout: list items=%zu height=%d ms=%u", e->items.size(), e->content_height, ms_since(list_started));
