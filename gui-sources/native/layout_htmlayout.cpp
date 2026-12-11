@@ -44,6 +44,10 @@ extern "C" {
 }
 
 #include "htmlayout/htmlayout_c.h"
+#ifdef XB360_HARFBUZZ
+#include <hb.h>
+#include <hb-ot.h>
+#endif
 
 extern "C" int resolve_page_link(const char *base, const char *href, char *url, size_t length);
 
@@ -485,9 +489,68 @@ struct engine {
         return stbtt_GetCodepointKernAdvance(&faces[face].info, previous, current) * scale_for(face, size);
     }
 
+#ifdef XB360_HARFBUZZ
+    struct shaped_glyph { unsigned index; int x, y, advance; };
+
+    static void release_hb_font(hb_font_t *font)
+    {
+        hb_font_destroy(font);
+    }
+
+    using shaping_font = std::unique_ptr<hb_font_t, decltype(&release_hb_font)>;
+    shaping_font hb_fonts[TYPEFACE_COUNT] = {
+        {nullptr, release_hb_font}, {nullptr, release_hb_font}, {nullptr, release_hb_font},
+        {nullptr, release_hb_font}, {nullptr, release_hb_font}, {nullptr, release_hb_font}
+    };
+
+    bool shape_run(int face, const char *text, size_t length, std::vector<shaped_glyph> &out)
+    {
+        if (face < 0 || !faces[face].ready || !length || length > 16384 ||
+            std::memchr(text, '\n', length) || std::memchr(text, '\t', length))
+            return false;
+        auto &font = hb_fonts[face];
+        if (!font) {
+            const auto &bytes = faces[face].bytes;
+            hb_blob_t *blob = hb_blob_create(reinterpret_cast<const char *>(bytes.data()),
+                static_cast<unsigned>(bytes.size()), HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+            hb_face_t *font_face = hb_face_create(blob, 0);
+            hb_blob_destroy(blob);
+            font.reset(hb_font_create(font_face));
+            hb_face_destroy(font_face);
+            hb_ot_font_set_funcs(font.get());
+        }
+        std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)> buffer(hb_buffer_create(), hb_buffer_destroy);
+        hb_buffer_add_utf8(buffer.get(), text, static_cast<int>(length), 0, static_cast<int>(length));
+        hb_buffer_guess_segment_properties(buffer.get());
+        hb_shape(font.get(), buffer.get(), nullptr, 0);
+        unsigned count = 0;
+        const auto *info = hb_buffer_get_glyph_infos(buffer.get(), &count);
+        const auto *positions = hb_buffer_get_glyph_positions(buffer.get(), nullptr);
+        if (!info || !positions || !count || count > 32768 || !hb_buffer_allocation_successful(buffer.get()))
+            return false;
+        out.reserve(count);
+        for (unsigned i = 0; i < count; ++i) {
+            if (!info[i].codepoint)
+                return false; // Preserve the fallback font path for missing glyphs.
+            out.push_back({info[i].codepoint, positions[i].x_offset, positions[i].y_offset,
+                           positions[i].x_advance});
+        }
+        return true;
+    }
+#endif
+
     float measure(const char *text, size_t length, const char *family, float size, const char *weight)
     {
         const int preferred = face_for(family, weight);
+#ifdef XB360_HARFBUZZ
+        std::vector<shaped_glyph> shaped;
+        if (shape_run(preferred, text, length, shaped)) {
+            float advance_units = 0.0f;
+            for (const auto &glyph : shaped)
+                advance_units += glyph.advance;
+            return advance_units * scale_for(preferred, size);
+        }
+#endif
         int previous_face = -1;
         float sum = 0.0f;
         unsigned previous = 0;
@@ -1394,32 +1457,32 @@ struct engine {
         }
     }
 
-    const glyph *glyph_for(int face, unsigned cp, int size)
+    const glyph *glyph_for(int face, unsigned index, int size)
     {
         if (face < 0 || !faces[face].ready || size < 4 || size > 128)
             return nullptr;
-        if (glyph *cached = glyphs.find(face, size, static_cast<int>(cp)))
+        if (glyph *cached = glyphs.find(face, size, static_cast<int>(index)))
             return cached;
         ++glyphs.misses;
         int x0, y0, x1, y1;
-        stbtt_GetCodepointBitmapBox(&faces[face].info, static_cast<int>(cp), scale_for(face, size),
+        stbtt_GetGlyphBitmapBox(&faces[face].info, static_cast<int>(index), scale_for(face, size),
                                     scale_for(face, size), &x0, &y0, &x1, &y1);
         int w = x1 - x0, h = y1 - y0;
         if (w <= 0 || h <= 0 || w > 256 || h > 256) {
-            glyph *blank = glyphs.reserve(face, size, static_cast<int>(cp), 0);
+            glyph *blank = glyphs.reserve(face, size, static_cast<int>(index), 0);
             if (blank) {
                 blank->w = blank->h = 0;
                 blank->xoff = blank->yoff = 0;
             }
             return blank;
         }
-        glyph *slot = glyphs.reserve(face, size, static_cast<int>(cp), static_cast<size_t>(w) * h);
+        glyph *slot = glyphs.reserve(face, size, static_cast<int>(index), static_cast<size_t>(w) * h);
         if (!slot)
             return nullptr;
         slot->w = w; slot->h = h; slot->xoff = x0; slot->yoff = y0;
-        stbtt_MakeCodepointBitmapSubpixel(&faces[face].info, slot->coverage.data(), w, h, w,
+        stbtt_MakeGlyphBitmapSubpixel(&faces[face].info, slot->coverage.data(), w, h, w,
                                           scale_for(face, size), scale_for(face, size), 0.0f, 0.0f,
-                                          static_cast<int>(cp));
+                                          static_cast<int>(index));
         return slot;
     }
 
@@ -1431,34 +1494,14 @@ struct engine {
         int ascent_pixels = static_cast<int>(faces[item.face].ascent * scale_for(item.face, size) + 0.5f);
         int baseline = static_cast<int>(item.y) - off + ascent_pixels;
         float pen_x = item.x;
-        unsigned previous = 0;
-        int previous_face = -1;
-        const char *at = item.text.c_str(), *end = at + item.text.size();
-        while (at < end) {
-            unsigned cp = decode_utf8(at, end);
-            if (cp == '\n' || cp == '\t')
-                cp = ' ';
-            if (cp < 32)
-                continue;
-            const int face = face_for_codepoint(item.face, cp);
-            if (previous_face == face)
-                pen_x += kern(face, previous, cp, item.size);
-            previous_face = face;
-            previous = cp;
-            if (cp == ' ') { pen_x += advance(face, cp, item.size); continue; }
-            const glyph *g = glyph_for(face, cp, size);
-            int gx = static_cast<int>(std::round(pen_x)) + (g ? g->xoff : 0);
-            pen_x += advance(face, cp, item.size);
-            if (!g)
-                continue;
-            int gy = baseline + g->yoff;
-            for (int row = 0; row < g->h; ++row) {
+        const auto paint_glyph = [&](const glyph &g, int gx, int gy) {
+            for (int row = 0; row < g.h; ++row) {
                 int py = gy + row;
                 if (py < iy0 || py >= iy1 || py >= canvas_height || py < 0)
                     continue;
-                const unsigned char *src = g->coverage.data() + static_cast<size_t>(row) * g->w;
+                const unsigned char *src = g.coverage.data() + static_cast<size_t>(row) * g.w;
                 uint32_t *dst = canvas + static_cast<size_t>(py) * canvas_width;
-                for (int col = 0; col < g->w; ++col) {
+                for (int col = 0; col < g.w; ++col) {
                     unsigned coverage = src[col];
                     if (!coverage)
                         continue;
@@ -1468,6 +1511,39 @@ struct engine {
                     unsigned alpha = (coverage * (item.color >> 24 ? item.color >> 24 : 255u)) / 255u;
                     dst[px] = blend(dst[px], item.color, alpha);
                 }
+            }
+        };
+#ifdef XB360_HARFBUZZ
+        std::vector<shaped_glyph> shaped;
+        if (shape_run(item.face, item.text.data(), item.text.size(), shaped)) {
+            const float scale = scale_for(item.face, item.size);
+            for (const auto &entry : shaped) {
+                if (const glyph *g = glyph_for(item.face, entry.index, size))
+                    paint_glyph(*g, static_cast<int>(std::round(pen_x + entry.x * scale)) + g->xoff,
+                                baseline - static_cast<int>(std::round(entry.y * scale)) + g->yoff);
+                pen_x += entry.advance * scale;
+            }
+        } else
+#endif
+        {
+            unsigned previous = 0;
+            int previous_face = -1;
+            const char *at = item.text.c_str(), *end = at + item.text.size();
+            while (at < end) {
+                unsigned cp = decode_utf8(at, end);
+                if (cp == '\n' || cp == '\t')
+                    cp = ' ';
+                if (cp < 32)
+                    continue;
+                const int face = face_for_codepoint(item.face, cp);
+                if (previous_face == face)
+                    pen_x += kern(face, previous, cp, item.size);
+                previous_face = face;
+                previous = cp;
+                const auto index = static_cast<unsigned>(stbtt_FindGlyphIndex(&faces[face].info, cp));
+                if (const glyph *g = glyph_for(face, index, size))
+                    paint_glyph(*g, static_cast<int>(std::round(pen_x)) + g->xoff, baseline + g->yoff);
+                pen_x += advance(face, cp, item.size);
             }
         }
         if (item.underline)
