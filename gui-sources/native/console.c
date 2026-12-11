@@ -687,8 +687,10 @@ static void *navigate(void *context)
     struct navigation *nav = context;
     nav->requested = false;
 #ifdef XB360_LAYOUT_HTMLAYOUT
+    const bool native_form = nav->pending_form.fields != NULL;
     const bool native_post = nav->pending_form.post;
 #else
+    const bool native_form = false;
     const bool native_post = false;
 #endif
 #ifdef XB360_LAYOUT
@@ -994,7 +996,7 @@ static void *navigate(void *context)
     }
 #ifdef XB360_LEXBOR
     static const char search_prefix[] = "https://www.google.com/search?q=";
-    if (!native_post && !stream && !strncmp(address, search_prefix, sizeof(search_prefix) - 1)) {
+    if (!native_form && !stream && !strncmp(address, search_prefix, sizeof(search_prefix) - 1)) {
         refresh_browser_ca();
         load_search_results(nav, address, address + sizeof(search_prefix) - 1);
         strcpy(nav->url, address);
@@ -2605,14 +2607,17 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                             enum form_control_kind kind = form_control_kind(control);
                             if (kind == FORM_CONTROL_SUBMIT) {
                                 struct form_submission form;
+                                const char *prefix = nav->live ? "site:js:" : "site:";
                                 if (form_submission_from_button(control, nav->effective_url,
-                                                               nav->links.base_href, &form) && form.post) {
+                                                               nav->links.base_href, &form) &&
+                                    strlen(prefix) + strlen(form.url) < sizeof(nav->url)) {
                                     nav->pending_form = form;
-                                    snprintf(nav->url, sizeof(nav->url), "%s", form.url);
+                                    snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, form.url);
+                                    xsdk_log_write("input: submitting form method=%s", form.post ? "POST" : "GET");
                                     submit = true;
                                 } else {
                                     form_submission_free(&form);
-                                    snprintf(page_hint, sizeof(page_hint), "Form unavailable. Use Search page for GET queries.");
+                                    snprintf(page_hint, sizeof(page_hint), "Form unavailable or URL too long.");
                                     page_hint_until = monotonic_ms() + 2500;
                                 }
                             } else if (kind == FORM_CONTROL_CHECKBOX || kind == FORM_CONTROL_RADIO ||
@@ -2902,6 +2907,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 atomic_store(&layout_abort, true);
                 submit = false;
                 screen_submit = false;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+                form_submission_free(&nav->pending_form);
+#endif
                 /* Test71: возврат на тот экран, откуда пользователь и нажал A —
                  * иначе он оказывается на экране браузера, где второе нажатие A
                  * уже ни к чему не приводит. */

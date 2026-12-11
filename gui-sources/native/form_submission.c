@@ -450,13 +450,19 @@ bool form_submission_prepare(lxb_dom_node_t *form, lxb_dom_node_t *submitter,
             out->request.body_size = strlen(body);
         }
     } else {
+        char fragment[sizeof(out->url)] = "";
+        const char *hash = strchr(out->url, '#');
+        if (hash)
+            strcpy(fragment, hash);
         char *query = out->url + strcspn(out->url, "?#");
-        size_t space = sizeof(out->url) - (size_t)(query - out->url);
-        if (space < 2)
+        const size_t space = sizeof(out->url) - (size_t)(query - out->url);
+        const size_t fragment_size = strlen(fragment);
+        if (space < fragment_size + 2)
             goto fail;
         *query++ = '?';
-        if (!encode(out, query, space - 1))
+        if (!encode(out, query, space - fragment_size - 1))
             goto fail;
+        strcat(query, fragment);
     }
     return true;
 
