@@ -688,7 +688,6 @@ static void *navigate(void *context)
     bool scripts = false, text_mode = false, stream = false, site_mode = false;
     bool js_gate_page = false;
 #ifdef XB360_LAYOUT
-    bool memory_skipped = false;
 #endif
     char address[BROWSER_URL_BYTES];
     if (nav->edit) {
@@ -1135,19 +1134,15 @@ static void *navigate(void *context)
         }
 #endif
 #ifdef XB360_LAYOUT
-        /* WIP5: paint server error documents in SITE too. */
         const bool page_ok = page.status >= 200 && page.status < 300;
+        const bool html_document = !strncasecmp(page.media_type, "text/html", 9) ||
+             !strncasecmp(page.media_type, "application/xhtml+xml", 21) ||
+             (site_mode && !page.media_type[0]);
         unsigned free_mb = 0;
         const size_t layout_allowed = layout_allowed_bytes(layout_free_bytes(&free_mb));
-        memory_skipped = page.size > layout_allowed;
-        if (memory_skipped)
-            xsdk_log_write("mem: skip graphics free=%uMB html=%zu allowed=%zu url=%s",
-                           free_mb, page.size, layout_allowed, address);
-        if (!text_mode && (page_ok || (site_mode && page.status >= 400 && page.status < 600)) &&
-            page.body && page.size && !memory_skipped &&
-            (!strncasecmp(page.media_type, "text/html", 9) ||
-             !strncasecmp(page.media_type, "application/xhtml+xml", 21) ||
-             (site_mode && !page.media_type[0]))) {
+        const bool memory_skipped = page.size > layout_allowed;
+        if (!text_mode && html_document && (page_ok || page.status >= 400) &&
+            page.body && page.size && !memory_skipped) {
             /* WIP4: keep the original layout if JavaScript cannot paint. */
             if (!nav->viewport_width)
                 nav->viewport_width = 960;
@@ -1279,6 +1274,15 @@ static void *navigate(void *context)
                 goto copy_address;
             }
         }
+        if (!text_mode && html_document) {
+            xsdk_log_write("layout: failed status=%ld bytes=%zu budget=%zu url=%s",
+                           page.status, page.size, layout_allowed, address);
+            snprintf(nav->result, sizeof(nav->result), "HTTP %ld: %s", page.status,
+                     memory_skipped ? "Page exceeds graphics memory budget." :
+                                      "Could not render the page.");
+            free_page(&page);
+            goto copy_address;
+        }
 #endif
         enum wav_result audio = page.status >= 200 && page.status < 300 ?
             browser_wav_play(page.body, page.size) : WAV_UNRECOGNIZED;
@@ -1305,16 +1309,6 @@ static void *navigate(void *context)
                 snprintf(nav->result, sizeof(nav->result), "Image unsupported or over size limit.");
             else
                 preview(&page, nav->result, &nav->links, scripts);
-#ifdef XB360_LAYOUT
-                if (memory_skipped) {
-                    static const char note[] = "Memory guard: page too large for graphics, text only.\n\n";
-                    size_t text = strlen(nav->result);
-                    if (text + sizeof(note) < PAGE_TEXT_BYTES) {
-                        memmove(nav->result + sizeof(note) - 1, nav->result, text + 1);
-                        memcpy(nav->result, note, sizeof(note) - 1);
-                    }
-                }
-#endif
         } else {
             const char *message = audio == WAV_STARTED ? (mp3 ? "Playing MP3 audio." : "Playing WAV audio.") :
                 audio == WAV_UNSUPPORTED ? (mp3 ? "Unsupported MP3 or decoded audio exceeds 16 MiB." :

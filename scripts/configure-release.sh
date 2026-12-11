@@ -8,6 +8,7 @@ cmake -S gui-sources/native -B build-release -G Ninja \
   -DCURL_XENON_DIR="$DEPS/curl-xenon" -DMBEDTLS_XENON_DIR="$DEPS/mbedtls-xenon" \
   -DLEXBOR_DIR="$DEPS/lexbor" -DQUICKJS_DIR="$DEPS/quickjs" \
   -DLITEHTML_DIR="$DEPS/litehtml" -DLITEHTML_BUILD_DIR="$XENON_LIBS/litehtml" \
+  -DXB360_LAYOUT_ENGINE=htmlayout -DHTMLAYOUT_BUILD_DIR="$XENON_LIBS/htmlayout" \
   -DNUKLEAR_DIR="$DEPS/nuklear" \
   -DWEBP_DIR="$DEPS/libwebp" -DSTB_DIR="$DEPS/stb" -DMINIMP3_DIR="$DEPS/minimp3" \
   -DJPEG_TURBO_DIR="$DEPS/libjpeg-turbo" -DJPEG_TURBO_BUILD_DIR="$XENON_LIBS/work/libjpeg-turbo" \

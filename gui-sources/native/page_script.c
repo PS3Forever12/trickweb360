@@ -137,7 +137,7 @@ static lxb_dom_element_t *lookup(struct script_run *run, const char *name, size_
 }
 
 enum dom_operation { DOM_EXISTS, DOM_TEXT, DOM_SET_TEXT, DOM_HIDDEN, DOM_SET_HIDDEN,
-                     DOM_CLASS, DOM_SET_CLASS, DOM_NODE_ID };
+                     DOM_CLASS, DOM_SET_CLASS, DOM_NODE_ID, DOM_STYLE, DOM_SET_STYLE };
 
 static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int operation)
 {
@@ -175,9 +175,12 @@ static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         return result;
     }
     static const lxb_char_t hidden[] = "hidden", classname[] = "class";
-    if (operation == DOM_CLASS) {
+    static const lxb_char_t style[] = "style";
+    if (operation == DOM_CLASS || operation == DOM_STYLE) {
+        const lxb_char_t *attr = operation == DOM_STYLE ? style : classname;
+        size_t attr_size = operation == DOM_STYLE ? sizeof(style) - 1 : sizeof(classname) - 1;
         size_t length = 0;
-        const lxb_char_t *value = lxb_dom_element_get_attribute(element, classname, sizeof(classname) - 1, &length);
+        const lxb_char_t *value = lxb_dom_element_get_attribute(element, attr, attr_size, &length);
         return JS_NewStringLen(ctx, value ? (const char *)value : "", value && length <= 4096 ? length : 0);
     }
     if (operation == DOM_HIDDEN)
@@ -207,6 +210,9 @@ static JSValue dom_access(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     bool okay = element && size <= 4096;
     if (okay && operation == DOM_SET_CLASS)
         okay = lxb_dom_element_set_attribute(element, classname, sizeof(classname) - 1,
+                                             (const lxb_char_t *)text, size) != NULL;
+    else if (okay && operation == DOM_SET_STYLE)
+        okay = lxb_dom_element_set_attribute(element, style, sizeof(style) - 1,
                                              (const lxb_char_t *)text, size) != NULL;
     else if (okay)
         okay = lxb_dom_node_text_content_set(lxb_dom_interface_node(element),
@@ -346,14 +352,14 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
     run->context = ctx;
     JS_SetContextOpaque(ctx, run);
     JSValue global = JS_GetGlobalObject(ctx);
-    const char *const names[] = {"__has", "__text", "__setText", "__hidden", "__setHidden", "__class", "__setClass", "__nodeId"};
+    const char *const names[] = {"__has", "__text", "__setText", "__hidden", "__setHidden", "__class", "__setClass", "__nodeId", "__style", "__setStyle"};
     for (int i = 0; i < (int)(sizeof(names) / sizeof(*names)); ++i)
         JS_SetPropertyStr(ctx, global, names[i],
                           JS_NewCFunctionMagic(ctx, dom_access, names[i], 3, JS_CFUNC_generic_magic, i));
     JS_FreeValue(ctx, global);
 
     static const char setup[] =
-        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId){"
+        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle){"
         "  if(typeof console==='undefined'){"
         "    globalThis.console={log:function(){},warn:function(){},error:function(){},"
         "      info:function(){},debug:function(){},trace:function(){}};"
@@ -363,7 +369,9 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "    key=String(key); if(!has(key,selector))return null;"
         "    const id=nodeId(key,selector);"
         "    if(id!==null){ key='[data-xbw-node=\"'+id+'\"]'; selector=true; }"
-        "    return {addEventListener(type,fn){"
+        "    const style={get cssText(){return getStyle(key,selector);},"
+        "      set cssText(value){setStyle(key,selector,String(value));}};"
+        "    return {get style(){return style;},addEventListener(type,fn){"
         "      if(id!==null&&type==='click'&&typeof fn==='function'&&listeners.length<64)listeners.push([id,fn]);},"
         "      get textContent(){return text(key,selector);},"
         "      set textContent(value){setText(key,selector,String(value));},"
@@ -375,11 +383,11 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "  globalThis.window=globalThis;"
         "  globalThis.document={getElementById:id=>node(id,false),querySelector:key=>node(key,true),"
         "    addEventListener:(type,fn)=>{if(type==='DOMContentLoaded'&&typeof fn==='function'&&ready.length<32)ready.push(fn);}};"
-        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId'])delete globalThis[key];"
+        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle'])delete globalThis[key];"
         "  return id=>{if(id===undefined){for(const fn of ready)fn.call(document,{type:'DOMContentLoaded'});return;}"
         "    const target=node('[data-xbw-node=\"'+id+'\"]',true);"
         "    for(const entry of listeners.slice())if(entry[0]===id)entry[1].call(target,{type:'click',target});};"
-        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId);";
+        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle);";
     JSValue ready = JS_Eval(ctx, setup, sizeof(setup) - 1, "<dom>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(ready)) {
         free_exception(ctx);

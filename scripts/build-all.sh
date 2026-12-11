@@ -31,6 +31,7 @@ fi
 
 echo "=== [4/9] static libs (zlib, brotli, nghttp2, litehtml, FFmpeg aac) ==="
 bash scripts/build-deps.sh
+bash scripts/build-htmlayout.sh
 
 echo "=== [5/9] configure ==="
 bash scripts/configure-release.sh
