@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Test99 fetch</title>
+</head>
+<body>
+<h1>Test99: fetch</h1>
+<p>Результаты уходят в <code>console.log</code> (в логе строка <code>js: ...</code>) и в блок ниже.</p>
+<pre id="out">waiting...</pre>
+<script>
+var log = [];
+function show(line) {
+  log.push(line);
+  console.log(line);
+  var box = document.getElementById('out');
+  if (box) box.textContent = log.join('\n');
+}
+
+fetch('https://example.com')
+  .then(function (r) { show('T1 text status=' + r.status + ' ok=' + r.ok + ' url=' + r.url); return r.text(); })
+  .then(function (t) { show('T1 len=' + t.length + ' head=' + t.substring(0, 40)); })
+  .catch(function (e) { show('T1 FAIL ' + e.name + ': ' + e.message); });
+
+fetch('https://httpbin.org/json')
+  .then(function (r) { show('T2 json status=' + r.status); return r.json(); })
+  .then(function (j) { show('T2 title=' + j.slideshow.title + ' author=' + j.slideshow.author); })
+  .catch(function (e) { show('T2 FAIL ' + e.name + ': ' + e.message); });
+
+fetch('https://httpbin.org/status/404')
+  .then(function (r) { show('T3 status=' + r.status + ' ok=' + r.ok); })
+  .catch(function (e) { show('T3 FAIL ' + e.name + ': ' + e.message); });
+
+fetch('https://httpbin.org/post', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"hello":"xenon"}' })
+  .then(function (r) { return r.json(); })
+  .then(function (j) { show('T4 post data=' + j.data + ' type=' + j.headers['Content-Type']); })
+  .catch(function (e) { show('T4 FAIL ' + e.name + ': ' + e.message); });
+</script>
+</body>
+</html>
