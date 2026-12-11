@@ -45,6 +45,7 @@ extern "C" {
 }
 
 #include "htmlayout/htmlayout_c.h"
+extern "C" lxb_dom_node_t *form_selected_option(lxb_dom_node_t *select);
 #ifdef XB360_HARFBUZZ
 #include <hb.h>
 #include <hb-ot.h>
@@ -953,7 +954,9 @@ struct engine {
                     std::string type = attribute(child, "type");
                     if (type == "hidden")
                         continue;
-                    hl_node_set_intrinsic_size(n, aw > 0 ? aw : 160.0f, ah > 0 ? ah : 22.0f);
+                    const bool checkable = type == "checkbox" || type == "radio";
+                    hl_node_set_intrinsic_size(n, aw > 0 ? aw : (checkable ? 13.0f : 160.0f),
+                                               ah > 0 ? ah : (checkable ? 13.0f : 22.0f));
                 } else if (tag == "textarea") {
                     hl_node_set_intrinsic_size(n, aw > 0 ? aw : 180.0f, ah > 0 ? ah : 60.0f);
                 } else if (tag == "select") {
@@ -1015,7 +1018,8 @@ struct engine {
 
             /* узел уже пристёгнут выше (сразу после создания) */
             ++nodes;
-            if (tag != "textarea")
+            if (tag != "textarea" && !(tag == "select" &&
+                !lxb_dom_element_has_attribute(el, reinterpret_cast<const lxb_char_t *>("multiple"), 8)))
                 build_tree(n, child, next_base, depth + 1);
         }
         return true;
@@ -1402,14 +1406,29 @@ struct engine {
         }
 
         const auto *control = static_cast<const node_ref *>(hl_node_get_userdata(n));
-        if (!hidden && control && (control->tag == "input" || control->tag == "textarea") && c.width > 0 && c.height > 0) {
+        if (!hidden && control && (control->tag == "input" || control->tag == "textarea" ||
+            control->tag == "select") && c.width > 0 && c.height > 0) {
             const bool textarea = control->tag == "textarea";
             const std::string type = textarea ? "" : attribute(control->dom, "type");
             const bool button = type == "submit" || type == "reset" || type == "button";
-            if (button || type.empty() || type == "text" || type == "search" ||
+            const bool select = control->tag == "select";
+            if ((type == "checkbox" || type == "radio") &&
+                lxb_dom_element_has_attribute(lxb_dom_interface_element(control->dom),
+                    reinterpret_cast<const lxb_char_t *>("checked"), 7)) {
+                const float mark = std::min(c.width, c.height) * 0.60f;
+                push_rect(n, abs_x + (c.width - mark) * 0.5f, abs_y + (c.height - mark) * 0.5f,
+                          mark, mark, text.color, child_clip, next_layer, fixed_subtree);
+            }
+            if (button || select || type.empty() || type == "text" || type == "search" ||
                 type == "email" || type == "url" || type == "tel" || type == "password" ||
                 type == "number") {
-                std::string label = textarea ? text_of(control->dom) : attribute(control->dom, "value");
+                std::string label;
+                if (select) {
+                    if (auto *option = form_selected_option(control->dom))
+                        label = text_of(option);
+                } else {
+                    label = textarea ? text_of(control->dom) : attribute(control->dom, "value");
+                }
                 text_ctx label_style = text;
                 if (type == "password" && !label.empty())
                     label.assign(std::min<size_t>(label.size(), 64), '*');
@@ -2170,7 +2189,7 @@ extern "C" lxb_dom_node_t *browser_layout_form_node(struct browser_layout *layou
     hl_node *hit = hl_document_hit_test_viewport(e->doc, x / scale, y / scale, 0.0f, e->scroll / scale);
     for (hl_node *node = hit; node; node = hl_node_parent(node)) {
         const auto *ref = static_cast<const node_ref *>(hl_node_get_userdata(node));
-        if (ref && (ref->tag == "input" || ref->tag == "textarea" || ref->tag == "button"))
+        if (ref && (ref->tag == "input" || ref->tag == "textarea" || ref->tag == "button" || ref->tag == "select"))
             return ref->dom;
     }
     return nullptr;

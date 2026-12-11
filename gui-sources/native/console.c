@@ -2607,6 +2607,18 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                     snprintf(page_hint, sizeof(page_hint), "Form unavailable. Use Search page for GET queries.");
                                     page_hint_until = monotonic_ms() + 2500;
                                 }
+                            } else if (kind == FORM_CONTROL_CHECKBOX || kind == FORM_CONTROL_RADIO ||
+                                       kind == FORM_CONTROL_SELECT) {
+                                if (form_control_activate(control)) {
+                                    const char *id = form_control_node_id(control);
+                                    if (nav->live && id)
+                                        live_markup_activate_form_control(nav->live, id);
+                                    browser_layout_repaint_form(nav->layout, &nav->image);
+                                    if (kind == FORM_CONTROL_SELECT) {
+                                        snprintf(page_hint, sizeof(page_hint), "A selects the next option");
+                                        page_hint_until = monotonic_ms() + 1800;
+                                    }
+                                }
                             } else if (browser_layout_hit_search_field(nav->layout, x, y, nav->links.form.name,
                                                                nav->links.form.action)) {
                                 xsdk_log_write("input: A opens keyboard for page search field");

@@ -64,23 +64,23 @@ static lxb_dom_node_t *next_in(lxb_dom_node_t *node, lxb_dom_node_t *root)
     return NULL;
 }
 
-static bool belongs_to(lxb_dom_node_t *node, lxb_dom_node_t *form, lxb_dom_node_t *root)
+static lxb_dom_node_t *form_owner(lxb_dom_node_t *node, lxb_dom_node_t *root)
 {
-    const char *owner = attr(node, "form");
-    if (owner) {
-        if (!*owner)
-            return false;
+    if (has_attr(node, "form")) {
+        const char *owner = attr(node, "form");
+        if (!owner || !*owner)
+            return NULL;
         for (lxb_dom_node_t *p = root; p; p = next_in(p, root)) {
             const char *id = attr(p, "id");
             if (id && !strcmp(owner, id))
-                return p == form;
+                return tag(p, LXB_TAG_FORM) ? p : NULL;
         }
-        return false;
+        return NULL;
     }
     for (lxb_dom_node_t *p = node->parent; p; p = p->parent)
         if (tag(p, LXB_TAG_FORM))
-            return p == form;
-    return false;
+            return p;
+    return NULL;
 }
 
 static bool same(const char *text, const char *expected)
@@ -90,14 +90,21 @@ static bool same(const char *text, const char *expected)
 
 enum form_control_kind form_control_kind(lxb_dom_node_t *node)
 {
-    if ((!tag(node, LXB_TAG_INPUT) && !tag(node, LXB_TAG_TEXTAREA) && !tag(node, LXB_TAG_BUTTON)) ||
+    if ((!tag(node, LXB_TAG_INPUT) && !tag(node, LXB_TAG_TEXTAREA) && !tag(node, LXB_TAG_BUTTON) &&
+         !tag(node, LXB_TAG_SELECT)) ||
         disabled(node))
         return FORM_CONTROL_NONE;
+    if (tag(node, LXB_TAG_SELECT))
+        return has_attr(node, "multiple") ? FORM_CONTROL_NONE : FORM_CONTROL_SELECT;
     const char *type = attr(node, "type");
     if (tag(node, LXB_TAG_BUTTON))
         return same(type, "button") || same(type, "reset") ? FORM_CONTROL_NONE : FORM_CONTROL_SUBMIT;
     if (tag(node, LXB_TAG_INPUT) && same(type, "submit"))
         return FORM_CONTROL_SUBMIT;
+    if (same(type, "checkbox"))
+        return FORM_CONTROL_CHECKBOX;
+    if (same(type, "radio"))
+        return FORM_CONTROL_RADIO;
     if (has_attr(node, "readonly"))
         return FORM_CONTROL_NONE;
     if (tag(node, LXB_TAG_INPUT) && same(type, "password"))
@@ -106,6 +113,87 @@ enum form_control_kind form_control_kind(lxb_dom_node_t *node)
         same(type, "email") || same(type, "search") || same(type, "tel") || same(type, "url"))
         return FORM_CONTROL_TEXT;
     return FORM_CONTROL_NONE;
+}
+
+static bool enabled_option(lxb_dom_node_t *node)
+{
+    return tag(node, LXB_TAG_OPTION) && !has_attr(node, "disabled") &&
+           !(tag(node->parent, LXB_TAG_OPTGROUP) && has_attr(node->parent, "disabled"));
+}
+
+lxb_dom_node_t *form_selected_option(lxb_dom_node_t *select)
+{
+    if (!tag(select, LXB_TAG_SELECT) || has_attr(select, "multiple"))
+        return NULL;
+    lxb_dom_node_t *first = NULL, *selected = NULL;
+    for (lxb_dom_node_t *node = select->first_child; node; node = next_in(node, select)) {
+        if (tag(node, LXB_TAG_OPTION) && has_attr(node, "selected"))
+            selected = node;
+        if (!first && enabled_option(node))
+            first = node;
+    }
+    return selected ? selected : first;
+}
+
+static bool set_boolean(lxb_dom_node_t *node, const char *name, bool value)
+{
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
+    if (!value) {
+        lxb_dom_element_remove_attribute(element, (const lxb_char_t *)name, strlen(name));
+        return true;
+    }
+    return lxb_dom_element_set_attribute(element, (const lxb_char_t *)name, strlen(name),
+                                         (const lxb_char_t *)"", 0) != NULL;
+}
+
+bool form_control_activate(lxb_dom_node_t *node)
+{
+    const enum form_control_kind kind = form_control_kind(node);
+    if (kind == FORM_CONTROL_CHECKBOX)
+        return set_boolean(node, "checked", !has_attr(node, "checked"));
+    if (kind == FORM_CONTROL_RADIO) {
+        lxb_dom_node_t *root = node;
+        while (root->parent)
+            root = root->parent;
+        const char *name = attr(node, "name");
+        lxb_dom_node_t *owner = form_owner(node, root);
+        if (!set_boolean(node, "checked", true))
+            return false;
+        if (name && *name)
+            for (lxb_dom_node_t *p = root; p; p = next_in(p, root)) {
+                if (p == node || !tag(p, LXB_TAG_INPUT) || !same(attr(p, "type"), "radio") ||
+                    !has_attr(p, "checked"))
+                    continue;
+                const char *other = attr(p, "name");
+                if (other && !strcmp(other, name) && form_owner(p, root) == owner)
+                    set_boolean(p, "checked", false);
+            }
+        return true;
+    }
+    if (kind != FORM_CONTROL_SELECT)
+        return false;
+    lxb_dom_node_t *current = form_selected_option(node), *first = NULL, *next = NULL;
+    bool passed = !current;
+    for (lxb_dom_node_t *p = node->first_child; p; p = next_in(p, node)) {
+        if (enabled_option(p)) {
+            if (!first)
+                first = p;
+            if (passed) {
+                next = p;
+                break;
+            }
+        }
+        if (p == current)
+            passed = true;
+    }
+    if (!next)
+        next = first;
+    if (!next || !set_boolean(next, "selected", true))
+        return false;
+    for (lxb_dom_node_t *p = node->first_child; p; p = next_in(p, node))
+        if (p != next && tag(p, LXB_TAG_OPTION) && has_attr(p, "selected"))
+            set_boolean(p, "selected", false);
+    return true;
 }
 
 const char *form_control_node_id(lxb_dom_node_t *node)
@@ -130,25 +218,10 @@ bool form_submission_from_button(lxb_dom_node_t *submitter, const char *document
     *out = (struct form_submission){0};
     if (form_control_kind(submitter) != FORM_CONTROL_SUBMIT)
         return false;
-    const char *owner = attr(submitter, "form");
-    lxb_dom_node_t *form = submitter->parent;
-    if (owner) {
-        lxb_dom_node_t *root = submitter;
-        while (root->parent)
-            root = root->parent;
-        form = NULL;
-        for (lxb_dom_node_t *node = root; node; node = next_in(node, root)) {
-            const char *id = attr(node, "id");
-            if (id && !strcmp(owner, id)) {
-                form = node;
-                break;
-            }
-        }
-    } else {
-        while (form && !tag(form, LXB_TAG_FORM))
-            form = form->parent;
-    }
-    return form_submission_prepare(form, submitter, document_url, base_href, out);
+    lxb_dom_node_t *root = submitter;
+    while (root->parent)
+        root = root->parent;
+    return form_submission_prepare(form_owner(submitter, root), submitter, document_url, base_href, out);
 }
 
 static bool add_field(struct form_submission *out, const char *name, const char *value, size_t *left)
@@ -181,32 +254,21 @@ static bool add_text_node(struct form_submission *out, const char *name, lxb_dom
 
 static bool collect_select(struct form_submission *out, const char *name, lxb_dom_node_t *select, size_t *left)
 {
-    const bool multiple = has_attr(select, "multiple");
-    lxb_dom_node_t *selected = NULL, *first = NULL;
+    if (!has_attr(select, "multiple")) {
+        lxb_dom_node_t *option = form_selected_option(select);
+        if (!enabled_option(option))
+            return true;
+        const char *value = attr(option, "value");
+        return value ? add_field(out, name, value, left) : add_text_node(out, name, option, left);
+    }
     for (lxb_dom_node_t *node = select->first_child; node; node = next_in(node, select)) {
-        if (!tag(node, LXB_TAG_OPTION) || has_attr(node, "disabled") ||
-            (tag(node->parent, LXB_TAG_OPTGROUP) && has_attr(node->parent, "disabled")))
+        if (!enabled_option(node) || !has_attr(node, "selected"))
             continue;
-        if (!first)
-            first = node;
-        if (!has_attr(node, "selected"))
-            continue;
-        if (!multiple) {
-            selected = node;
-            continue;
-        }
         const char *value = attr(node, "value");
         if (!(value ? add_field(out, name, value, left) : add_text_node(out, name, node, left)))
             return false;
     }
-    if (multiple)
-        return true;
-    if (!selected)
-        selected = first;
-    if (!selected)
-        return true;
-    const char *value = attr(selected, "value");
-    return value ? add_field(out, name, value, left) : add_text_node(out, name, selected, left);
+    return true;
 }
 
 static bool gather(struct form_submission *out, lxb_dom_node_t *form, lxb_dom_node_t *submitter,
@@ -216,7 +278,7 @@ static bool gather(struct form_submission *out, lxb_dom_node_t *form, lxb_dom_no
     for (lxb_dom_node_t *node = root; node; node = next_in(node, root)) {
         const bool input = tag(node, LXB_TAG_INPUT), button = tag(node, LXB_TAG_BUTTON);
         const bool textarea = tag(node, LXB_TAG_TEXTAREA), select = tag(node, LXB_TAG_SELECT);
-        if ((!input && !button && !textarea && !select) || !belongs_to(node, form, root) || disabled(node))
+        if ((!input && !button && !textarea && !select) || form_owner(node, root) != form || disabled(node))
             continue;
         const char *name = attr(node, "name");
         if (!name || !*name)
@@ -321,7 +383,7 @@ bool form_submission_prepare(lxb_dom_node_t *form, lxb_dom_node_t *submitter,
     while (root->parent)
         root = root->parent;
     if (submitter && (!(tag(submitter, LXB_TAG_INPUT) || tag(submitter, LXB_TAG_BUTTON)) ||
-                      !belongs_to(submitter, form, root) || disabled(submitter)))
+                      form_owner(submitter, root) != form || disabled(submitter)))
         return false;
     const char *submit_type = attr(submitter, "type");
     if (submitter && ((tag(submitter, LXB_TAG_INPUT) && !same(submit_type, "submit")) ||

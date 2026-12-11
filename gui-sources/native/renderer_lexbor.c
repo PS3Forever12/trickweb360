@@ -706,17 +706,27 @@ bool live_markup_tick(struct live_markup *page)
     return page && browser_script_tick(page->scripts);
 }
 
-bool live_markup_set_form_value(struct live_markup *page, const char *node_id, const char *value)
+static lxb_dom_node_t *live_control(struct live_markup *page, const char *node_id)
 {
     if (!page || !node_id || !*node_id)
-        return false;
+        return NULL;
     lxb_dom_node_t *root = lxb_dom_interface_node(page->document);
     for (lxb_dom_node_t *node = root->first_child; node; node = advance(node, root, false)) {
         const char *id = form_control_node_id(node);
         if (id && !strcmp(id, node_id))
-            return form_control_set_value(node, value);
+            return node;
     }
-    return false;
+    return NULL;
+}
+
+bool live_markup_activate_form_control(struct live_markup *page, const char *node_id)
+{
+    return form_control_activate(live_control(page, node_id));
+}
+
+bool live_markup_set_form_value(struct live_markup *page, const char *node_id, const char *value)
+{
+    return form_control_set_value(live_control(page, node_id), value);
 }
 
 bool live_markup_click(struct live_markup *page, const char *node_id)

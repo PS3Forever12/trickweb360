@@ -9,8 +9,8 @@ int main(int argc, char **argv){
  "<input id=user name=user value=old><input id=pass name=password type=password>"
  "<input type=hidden name=csrf value=fixture>"
  "<fieldset disabled><legend><input name=legend value=ok></legend><input name=omit value=no></fieldset>"
- "<input type=checkbox name=mark checked><input type=radio name=mark checked value=two>"
- "<textarea name=note>one\ntwo</textarea><select name=pick><option>A</option><option selected value=B>B</option></select>"
+ "<input id=check type=checkbox name=mark><input type=radio name=mark checked value=old><input id=radio type=radio name=mark value=two>"
+ "<textarea name=note>one\ntwo</textarea><select id=pick name=pick><option>A</option><option disabled>skip</option><option value=B>B</option></select>"
  "<button name=which value=first>One</button><button id=second name=which value=second>Two</button></form>";
  lxb_html_document_t *doc=lxb_html_document_create();
  assert(lxb_html_document_parse(doc,(const lxb_char_t*)html,strlen(html))==LXB_STATUS_OK);
@@ -21,6 +21,11 @@ int main(int argc, char **argv){
  assert(form_control_kind(lxb_dom_interface_node(pass))==FORM_CONTROL_PASSWORD);
  assert(form_control_set_value(lxb_dom_interface_node(user),"alice"));
  assert(form_control_set_value(lxb_dom_interface_node(pass),"test"));
+ const char *controls[] = {"check", "radio", "pick"};
+ for (unsigned i = 0; i < sizeof(controls) / sizeof(*controls); ++i) {
+    lxb_dom_element_t *control = lxb_dom_element_by_id(root, (const lxb_char_t *)controls[i], strlen(controls[i]));
+    assert(control && form_control_activate(lxb_dom_interface_node(control)));
+ }
  lxb_dom_element_t *button=lxb_dom_element_by_id(root,(const lxb_char_t*)"second",6);
  struct form_submission post;
  assert(form_submission_from_button(lxb_dom_interface_node(button),argv[1],NULL,&post)&&post.post);
