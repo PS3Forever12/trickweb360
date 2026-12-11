@@ -1229,7 +1229,7 @@ static bool resource_supported(enum resource_kind kind, const char *mime, const 
 }
 
 static char *fetch_resource(const char *document, const char *href, const char *ca_file,
-                            size_t *size, enum resource_kind kind)
+                            size_t *size, enum resource_kind kind, long timeout_ms)
 {
     char url[BROWSER_URL_BYTES], error[256];
     struct page resource;
@@ -1241,11 +1241,12 @@ static char *fetch_resource(const char *document, const char *href, const char *
     char *cached = cache_lookup(url, size);
     if (cached)
         return cached;
-    if (block_contains(url))
+    if (timeout_ms < 0 || block_contains(url))
         return NULL;
     enum request_kind request = kind == RESOURCE_STYLE ? REQUEST_CSS :
                                 kind == RESOURCE_IMAGE ? REQUEST_IMAGE : REQUEST_RESOURCE;
-    if (fetch(url, ca_file, document, request, &resource, error, sizeof(error), NULL) != CURLE_OK)
+    if (fetch_request(url, ca_file, document, request, NULL, &resource, error, sizeof(error),
+                      NULL, NULL, 0, timeout_ms) != CURLE_OK)
         return NULL;
     if (kind == RESOURCE_SCRIPT && resource.effective_url[0] &&
         !same_origin(document, resource.effective_url)) {
@@ -1275,19 +1276,25 @@ static char *fetch_resource(const char *document, const char *href, const char *
     return resource.body;
 }
 
+char *fetch_layout_resource(const char *document, const char *href, const char *ca_file,
+                            size_t *size, bool image, long timeout_ms)
+{
+    return fetch_resource(document, href, ca_file, size, image ? RESOURCE_IMAGE : RESOURCE_STYLE, timeout_ms);
+}
+
 char *fetch_stylesheet(const char *document, const char *href, const char *ca_file, size_t *size)
 {
-    return fetch_resource(document, href, ca_file, size, RESOURCE_STYLE);
+    return fetch_resource(document, href, ca_file, size, RESOURCE_STYLE, 0);
 }
 
 char *fetch_script(const char *document, const char *href, const char *ca_file, size_t *size)
 {
-    return fetch_resource(document, href, ca_file, size, RESOURCE_SCRIPT);
+    return fetch_resource(document, href, ca_file, size, RESOURCE_SCRIPT, 0);
 }
 
 char *fetch_layout_image(const char *document, const char *href, const char *ca_file, size_t *size)
 {
-    return fetch_resource(document, href, ca_file, size, RESOURCE_IMAGE);
+    return fetch_resource(document, href, ca_file, size, RESOURCE_IMAGE, 0);
 }
 
 /* Warm the cache for the most promising images before litehtml asks for them.

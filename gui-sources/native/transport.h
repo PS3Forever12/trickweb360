@@ -61,6 +61,8 @@ int resolve_page_link(const char *base, const char *href, char *url, size_t leng
 struct browser_form;
 int browser_form_url(const char *document, const char *base, const struct browser_form *form,
                      const char *value, char *url, size_t capacity);
+char *fetch_layout_resource(const char *document, const char *href, const char *ca_file,
+                            size_t *size, bool image, long timeout_ms);
 char *fetch_stylesheet(const char *document, const char *href, const char *ca_file, size_t *size);
 char *fetch_script(const char *document, const char *href, const char *ca_file, size_t *size);
 char *fetch_layout_image(const char *document, const char *href, const char *ca_file, size_t *size);

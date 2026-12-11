@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cstdarg>
 #include <cmath>
 #include <cstdio>
@@ -421,7 +422,7 @@ std::atomic<size_t> composite_reservation::in_use{0};
 
 struct engine {
     int canvas_width, canvas_height;
-    std::string base;
+    std::string base, link_base;
     layout_resource load = nullptr;
     layout_resource fetch_image = nullptr;
     clock::time_point started = clock::now();
@@ -444,6 +445,9 @@ struct engine {
 
     std::vector<picture> pictures;
     std::vector<paint_item> items;
+    static constexpr size_t paint_block_size = 64;
+    struct paint_block { int top, bottom; bool fixed; };
+    std::vector<paint_block> paint_blocks;
     std::vector<std::pair<float, int>> layers;   /* (z, индекс в items) для сортировки */
 
     int scroll = 0;
@@ -671,7 +675,7 @@ struct engine {
         if (!load || stylesheets >= css_file_limit || css_bytes >= css_byte_limit) {
             ++css_skipped;
             if (css_logged++ < 3)
-                log("layout: css budget files=%u bytes=%zu href=%.96s", stylesheets, css_bytes, href.c_str());
+                log("layout: css budget files=%u bytes=%zu", stylesheets, css_bytes);
             return false;
         }
         const std::string where = against.empty() ? base : against;
@@ -684,7 +688,8 @@ struct engine {
         if (!body || !size || size > css_single_limit) {
             std::free(body);
             ++css_skipped;
-            log("layout: css failed fetch=%u ms bytes=%zu href=%.96s", ms_since(t0), size, url.c_str());
+            if (css_logged++ < 3)
+                log("layout: css failed fetch=%u ms bytes=%zu", ms_since(t0), size);
             return false;
         }
         if (css_bytes + size > css_byte_limit) {
@@ -699,8 +704,7 @@ struct engine {
         css_texts.push_back(std::move(stylesheet));
         ++stylesheets;
         css_bytes += size;
-        log("layout: css fetch=%u ms bytes=%zu total=%zu %s href=%.96s", ms_since(t0), size, css_bytes, what,
-            url.c_str());
+        log("layout: css fetch=%u ms bytes=%zu total=%zu %s", ms_since(t0), size, css_bytes, what);
         return true;
     }
 
@@ -882,6 +886,14 @@ struct engine {
                 continue;
             }
 
+            if (tag == "base" && link_base.empty()) {
+                const auto href = attribute(child, "href");
+                if (!href.empty()) {
+                    char resolved[512];
+                    if (!resolve_page_link(base.c_str(), href.c_str(), resolved, sizeof(resolved)))
+                        link_base = resolved;
+                }
+            }
             const clock::time_point api_started = clock::now();
             hl_node *n = hl_node_create_element(doc, tag.empty() ? "div" : tag.c_str());
             if (!n) {                     /* движок вернул NULL (исключение/память внутри) */
@@ -1480,11 +1492,33 @@ struct engine {
 
     void sort_items()
     {
-        std::stable_sort(items.begin(), items.end(), [](const paint_item &a, const paint_item &b) {
+        std::sort(items.begin(), items.end(), [](const paint_item &a, const paint_item &b) {
             if (a.layer != b.layer)
                 return a.layer < b.layer;
             return a.sequence < b.sequence;
         });
+        paint_blocks.clear();
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i % paint_block_size == 0)
+                paint_blocks.push_back({INT_MAX, INT_MIN, false});
+            const paint_item &item = items[i];
+            auto &block = paint_blocks.back();
+            const int y = static_cast<int>(item.y);
+            int h = static_cast<int>(item.h + 0.5f);
+            if (item.kind == item_text && h <= 0)
+                h = static_cast<int>(item.size * 1.4f);
+            block.top = std::min(block.top, y);
+            block.bottom = std::max(block.bottom, y + h);
+            block.fixed |= item.fixed;
+        }
+    }
+
+    hl_node *hit_at(unsigned x, unsigned y)
+    {
+        if (x >= static_cast<unsigned>(canvas_width) || y >= static_cast<unsigned>(canvas_height))
+            return nullptr;
+        return hl_document_hit_test_viewport(doc, x / display_scale, y / display_scale,
+                                             0.0f, scroll / display_scale);
     }
 
     /* ---------- растер в канвас ---------- */
@@ -1696,6 +1730,13 @@ struct engine {
     void paint_range(size_t begin, size_t end)
     {
         for (size_t i = begin; i < end; ++i) {
+            const auto &block = paint_blocks[i / paint_block_size];
+            if (!block.fixed && (block.bottom <= scroll || block.top - scroll >= canvas_height)) {
+                const size_t next = std::min(end, (i / paint_block_size + 1) * paint_block_size);
+                items_culled += next - i;
+                i = next - 1;
+                continue;
+            }
             const paint_item &item = items[i];
             /* position:fixed живёт во вьюпорте и скроллом не сдвигается */
             const int off = item.fixed ? 0 : scroll;
@@ -1879,7 +1920,7 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
             delete e;
             return nullptr;
         }
-        log("layout: dom nodes=%zu ms=%u", length, ms_since(stage_started));
+        log("layout: dom bytes=%zu ms=%u", length, ms_since(stage_started));
 
         e->doc = hl_document_create();
         if (!e->doc) { lxb_html_document_destroy(e->dom); e->dom = nullptr; delete e; return nullptr; }
@@ -1901,6 +1942,7 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
             hl_document_add_stylesheet(e->doc, e->css_texts[i].c_str());
 
         hl_text_metrics metrics = {cb_measure, cb_line, cb_ascent, e};
+        log("layout: css loaded=%u skipped=%u bytes=%zu", e->stylesheets, e->css_skipped, e->css_bytes);
         const clock::time_point layout_started = clock::now();
         const float vp_w = static_cast<float>(e->canvas_width);
         const float vp_h = static_cast<float>(e->canvas_height);
@@ -1931,6 +1973,11 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         float root_clip[4] = {0.0f, 0.0f, 1e6f, 1e6f};
         engine::text_ctx initial;
         e->collect(hl_document_get_root(e->doc), root_clip, 0, 0, 0.0f, 0.0f, initial, false, false);
+        if (e->items.empty()) {
+            log("layout: no paintable content, falling back to page status or text");
+            browser_layout_close(reinterpret_cast<struct browser_layout *>(e));
+            return nullptr;
+        }
         e->apply_fit_scale();               /* сжатие под ширину экрана до сортировки и растера */
         e->sort_items();
 #ifdef XB360_LAYOUT_HTMLAYOUT
@@ -1970,9 +2017,6 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         log("layout: images requested=%u decoded=%u fetch_failed=%u decode_failed=%u skipped=%u drawn=%u culled=%u",
             e->images_requested, e->images_decoded, e->images_failed, 0u, e->images_skipped, e->items_drawn,
             e->items_culled);
-        if (!e->items.size()) {
-            log("layout: warning empty display list");
-        }
         if (std::getenv("HL_DUMP")) {
             /* отладка на хосте: первые элементы по Y — видно, где начинается текст */
             std::vector<const paint_item *> top;
@@ -2197,8 +2241,7 @@ extern "C" lxb_dom_node_t *browser_layout_form_node(struct browser_layout *layou
     auto *e = reinterpret_cast<engine *>(layout);
     if (!e || !e->doc || x >= e->canvas_width || y >= e->canvas_height)
         return nullptr;
-    const float scale = e->display_scale > 0.01f ? e->display_scale : 1.0f;
-    hl_node *hit = hl_document_hit_test_viewport(e->doc, x / scale, y / scale, 0.0f, e->scroll / scale);
+    hl_node *hit = e->hit_at(x, y);
     for (hl_node *node = hit; node; node = hl_node_parent(node)) {
         const auto *ref = static_cast<const node_ref *>(hl_node_get_userdata(node));
         if (ref && (ref->tag == "input" || ref->tag == "textarea" || ref->tag == "button" || ref->tag == "select" || ref->tag == "option"))
@@ -2245,8 +2288,7 @@ extern "C" bool browser_layout_hit_search_field(struct browser_layout *layout, u
     if (!e || !e->doc || !name || !*name || !action || x >= e->canvas_width || y >= e->canvas_height)
         return false;
     try {
-        const float scale = e->display_scale > 0.01f ? e->display_scale : 1.0f;
-        hl_node *hit = hl_document_hit_test_viewport(e->doc, x / scale, y / scale, 0.0f, e->scroll / scale);
+        hl_node *hit = e->hit_at(x, y);
         auto *ref = hit ? static_cast<node_ref *>(hl_node_get_userdata(hit)) : nullptr;
         if (!ref || ref->tag != "input" || e->attribute(ref->dom, "name") != name)
             return false;
@@ -2296,8 +2338,7 @@ extern "C" bool browser_layout_click_target(struct browser_layout *layout, unsig
          * скролл тоже в пикселях поверхности. */
         /* Экранные пиксели страницы → CSS-координаты движка: делим на фактический
          * масштаб (он мог сжаться из-за fit-to-width), скролл в пикселях поверхности. */
-        const float s = e->display_scale > 0.01f ? e->display_scale : 1.0f;
-        hl_node *hit = hl_document_hit_test_viewport(e->doc, x / s, y / s, 0.0f, e->scroll / s);
+        hl_node *hit = e->hit_at(x, y);
         if (hit && hl_node_is_text(hit))
             hit = hl_node_parent(hit);
         for (hl_node *n = hit; n; n = hl_node_parent(n)) {
@@ -2315,12 +2356,12 @@ extern "C" bool browser_layout_click_target(struct browser_layout *layout, unsig
                 std::string href = e->attribute(ref->dom, "href");
                 if (href.empty())
                     continue;
-                std::string absolute = e->absolute(href, e->base);
-                if (absolute.size() >= capacity)
-                    absolute.resize(capacity - 1);
-                std::memcpy(out, absolute.c_str(), absolute.size());
-                out[absolute.size()] = 0;
-                return true;
+                const std::string &base = e->link_base.empty() ? e->base : e->link_base;
+                if (href.compare(0, 6, "about:") == 0 && href.size() < capacity) {
+                    std::memcpy(out, href.c_str(), href.size() + 1);
+                    return true;
+                }
+                return resolve_page_link(base.c_str(), href.c_str(), out, capacity) == 0;
             }
         }
         return false;

@@ -217,66 +217,30 @@ static char *read_packaged_bytes(const char *path, size_t *size)
 static atomic_bool layout_abort;
 
 #ifdef XB360_LAYOUT
-static char *load_layout_style(const char *document, const char *href, size_t *size)
+/* Only the navigation worker loads layout resources. Each render shares this deadline. */
+static uint64_t layout_resource_deadline;
+
+static char *load_layout_resource(const char *document, const char *href, size_t *size, bool image)
 {
+    *size = 0;
     if (atomic_load(&layout_abort))
         return NULL;
-    return fetch_stylesheet(document, href, browser_ca_file(), size);
-}
-static char *load_layout_image(const char *document, const char *href, size_t *size)
-{
-    if (atomic_load(&layout_abort))
-        return NULL;
-    return fetch_layout_image(document, href, browser_ca_file(), size);
-}
-#if defined(XB360_LEXBOR)
-/* Append image URLs referenced by url(...) rules of a stylesheet to the
- * prefetch pool, so litehtml does not have to fetch them one by one while the
- * user waits for the first frame. */
-static unsigned css_url_images(const char *css, size_t size, const char *base,
-                               char (*pool)[HTML_PREPASS_URL], unsigned total)
-{
-    if (!css || !size || !base)
-        return total;
-    for (size_t i = 0; i + 4 < size && total < HTML_PREPASS_PREFETCH; ++i) {
-        if ((css[i] != 'u' && css[i] != 'U') || strncasecmp(css + i, "url(", 4) != 0)
-            continue;
-        size_t j = i + 4;
-        while (j < size && (css[j] == ' ' || css[j] == '\t' || css[j] == '\n' || css[j] == '\r'))
-            ++j;
-        char quote = 0;
-        if (j < size && (css[j] == '"' || css[j] == '\''))
-            quote = css[j++];
-        size_t start = j;
-        while (j < size && css[j] != ')' && css[j] != ' ' && css[j] != '\t' &&
-               css[j] != '\n' && css[j] != '\r' && (!quote || css[j] != quote))
-            ++j;
-        i = j;
-        size_t length = j - start;
-        if (!length || length >= HTML_PREPASS_URL - 1 ||
-            (length >= 5 && !strncasecmp(css + start, "data:", 5)))
-            continue;
-        char candidate[HTML_PREPASS_URL];
-        memcpy(candidate, css + start, length);
-        candidate[length] = 0;
-        char absolute[BROWSER_URL_BYTES];
-        if (resolve_page_link(base, candidate, absolute, sizeof(absolute)))
-            strcpy(absolute, candidate);
-        if (strlen(absolute) >= HTML_PREPASS_URL)
-            continue;
-        bool known = false;
-        for (unsigned k = 0; k < total; ++k)
-            if (!strcmp(pool[k], absolute)) {
-                known = true;
-                break;
-            }
-        if (known)
-            continue;
-        strcpy(pool[total++], absolute);
-    }
-    return total;
+    const uint64_t now = monotonic_ms();
+    const uint64_t remaining = layout_resource_deadline > now ? layout_resource_deadline - now : 0;
+    const long timeout = !remaining ? -1 : remaining > 2000 ? 2000 : (long)remaining;
+    return fetch_layout_resource(document, href, browser_ca_file(), size, image, timeout);
 }
 
+static char *load_layout_style(const char *document, const char *href, size_t *size)
+{
+    return load_layout_resource(document, href, size, false);
+}
+
+static char *load_layout_image(const char *document, const char *href, size_t *size)
+{
+    return load_layout_resource(document, href, size, true);
+}
+#if defined(XB360_LEXBOR)
 static unsigned prefetch_page_resources(const char *document, const struct html_prepass *prepass)
 {
     static char pool[HTML_PREPASS_PREFETCH][HTML_PREPASS_URL];
@@ -285,19 +249,6 @@ static unsigned prefetch_page_resources(const char *document, const struct html_
         if (strlen(prepass->prefetch[i]) >= HTML_PREPASS_URL)
             continue;
         strcpy(pool[total++], prepass->prefetch[i]);
-    }
-    for (unsigned i = 0; i < prepass->link_count; ++i) {
-        size_t size = 0;
-        char *css = load_layout_style(document, prepass->links[i], &size);
-        if (!css)
-            continue;
-        char base[BROWSER_URL_BYTES];
-        if (resolve_page_link(document, prepass->links[i], base, sizeof(base)))
-            strcpy(base, document);
-        total = css_url_images(css, size, base, pool, total);
-        free(css);
-        if (total >= HTML_PREPASS_PREFETCH)
-            break;
     }
     if (!total)
         return 0;
@@ -471,87 +422,9 @@ static void paint_search_results(struct navigation *nav, const char *query, size
 size_t render_ddg_results(const char *html, size_t length, char *out, size_t capacity,
                           struct browser_links *links);
 
-/* DuckDuckGo отвечает 202/401/429, когда rate-limit'ит IP: тот же запрос через
- * пару секунд обычно отдаёт обычную страницу результатов. */
-static bool search_challenge_status(long status)
-{
-    return status == 202 || status == 401 || status == 429;
-}
-
-static bool duckduckgo_search_address(const char *address)
-{
-    return address && strstr(address, "duckduckgo.com") != NULL &&
-           strstr(address, "q=") != NULL;
-}
-
-static void search_challenge_pause(void)
-{
-    const struct timespec wait_time = {2, 0};
-    nanosleep(&wait_time, NULL);
-}
-
-/* Анти-бот страница вместо содержимого (pspx Security Check, DDG anomaly). */
 static bool page_is_js_gate(const struct page *page)
 {
     return gate_page_needs_js(page->body, page->size, page->status);
-}
-
-static bool page_is_rate_limited(const struct page *page)
-{
-    return page->status == 429 || page->status == 503;
-}
-
-/* pow-страницы pspx ведут себя иначе, чем URL с завершающим слэшем:
- * /forum отдаёт 401 "Security Check", /forum/ сразу отдаёт форум. */
-static bool url_needs_trailing_slash(const char *address, char *next, size_t capacity)
-{
-    size_t length = strcspn(address, "?#");
-    if (!length || address[length - 1] == '/' || length + 2 > capacity)
-        return false;
-    for (size_t i = length; i > 0 && address[i - 1] != '/'; --i)
-        if (address[i - 1] == '.')
-            return false;
-    snprintf(next, capacity, "%.*s/%s", (int)length, address, address + length);
-    return true;
-}
-
-/* Цепочка поисковиков: DDG часто отвечает 202/401 по rate-limit, тогда пробуем
- * DDG Lite, затем Bing (он отдаёт обычный HTML без JS-челленджа). */
-static bool search_next_provider(const char *address, char *next, size_t capacity)
-{
-    const char *query = strstr(address, "q=");
-    if (!query || !strstr(address, "duckduckgo.com"))
-        return false;
-    query += 2;
-    char encoded[384];
-    size_t length = strcspn(query, "&");
-    if (!length || length >= sizeof(encoded))
-        return false;
-    memcpy(encoded, query, length);
-    encoded[length] = 0;
-    if (strstr(address, "html.duckduckgo.com/html"))
-        snprintf(next, capacity, "https://lite.duckduckgo.com/lite/?q=%s", encoded);
-    else if (strstr(address, "lite.duckduckgo.com"))
-        snprintf(next, capacity, "https://www.bing.com/search?q=%s", encoded);
-    else
-        return false;
-    return true;
-}
-
-static bool refetch_page(char *address, size_t capacity, bool try_www, struct page *page,
-                         char *error, size_t error_size, struct navigation *nav, const char *why)
-{
-    xsdk_log_write("%s url=%s", why, address);
-    free_page(page);
-    if (fetch_browser_page(address, capacity, try_www, browser_ca_file(), page, error, error_size,
-                           &nav->downloaded)) {
-        xsdk_log_write("%s failed: %s", why, error);
-        return false;
-    }
-    memcpy(nav->effective_url, page->effective_url, sizeof(nav->effective_url));
-    nav->status = page->status;
-    xsdk_log_write("%s answer HTTP %ld bytes=%zu", why, page->status, page->size);
-    return true;
 }
 
 static void load_search_results(struct navigation *nav, const char *address, const char *query)
@@ -576,15 +449,6 @@ static void load_search_results(struct navigation *nav, const char *address, con
                      (int)query_length, query);
             provider = "DuckDuckGo";
             int ddg_status = fetch_page(fallback, browser_ca_file(), &page, error, sizeof(error));
-            if (!ddg_status && search_challenge_status(page.status)) {
-                xsdk_log_write("search: provider=ddg challenge HTTP %ld -> retry once", page.status);
-                free_page(&page);
-                search_challenge_pause();
-                ddg_status = fetch_page(fallback, browser_ca_file(), &page, error, sizeof(error));
-                if (!ddg_status)
-                    xsdk_log_write("search: provider=ddg retry HTTP %ld bytes=%zu",
-                                   page.status, page.size);
-            }
             if (!ddg_status) {
                 nav->status = page.status;
                 snprintf(nav->effective_url, sizeof(nav->effective_url), "%s", page.effective_url);
@@ -601,7 +465,10 @@ static void load_search_results(struct navigation *nav, const char *address, con
             paint_search_results(nav, query, query_length, provider);
 #endif
         } else {
-            snprintf(nav->result, sizeof(nav->result), "No results. Press Y to try another query.");
+            if (nav->status == 202 || nav->status == 401 || nav->status == 403 || nav->status == 429 || nav->status == 503)
+                snprintf(nav->result, sizeof(nav->result), "Search unavailable (HTTP %ld). Try again later.", nav->status);
+            else
+                snprintf(nav->result, sizeof(nav->result), "No results. Press Y to try another query.");
         }
     }
     setup_search_form(nav);
@@ -688,6 +555,9 @@ static void *navigate(void *context)
 {
     struct navigation *nav = context;
     nav->requested = false;
+#ifdef XB360_LAYOUT
+    layout_resource_deadline = monotonic_ms() + 6000;
+#endif
 #ifdef XB360_LAYOUT_HTMLAYOUT
     if (nav->live_submitter[0]) {
         bool changed;
@@ -733,7 +603,6 @@ static void *navigate(void *context)
     }
 #endif
     bool scripts = false, text_mode = false, stream = false, site_mode = false;
-    bool js_gate_page = false;
 #ifdef XB360_LAYOUT
 #endif
     char address[BROWSER_URL_BYTES];
@@ -1067,10 +936,10 @@ static void *navigate(void *context)
         }
         DbgPrint("TrickWeb360 response: HTTP %ld, body %lu bytes, type %s\n",
                  page.status, (unsigned long)page.size, page.media_type);
-        xsdk_log_write("page: media_type_is_html=%d viewport=%ux%u url=%s",
+        xsdk_log_write("page: media_type_is_html=%d viewport=%ux%u",
                         (int)(!strncasecmp(page.media_type, "text/html", 9) ||
                               !strncasecmp(page.media_type, "application/xhtml+xml", 21)),
-                        nav->viewport_width, nav->viewport_height, address);
+                        nav->viewport_width, nav->viewport_height);
 
         const char *protocol = page.http_version == CURL_HTTP_VERSION_2_0 ? "2" :
                                page.http_version == CURL_HTTP_VERSION_1_0 ? "1.0" : "1.1";
@@ -1080,65 +949,16 @@ static void *navigate(void *context)
         memcpy(nav->effective_url, page.effective_url, sizeof(nav->effective_url));
         nav->status = page.status;
 #ifdef XB360_LEXBOR
-        if (!native_post && duckduckgo_search_address(address) && search_challenge_status(page.status)) {
-            xsdk_log_write("search: provider=ddg challenge HTTP %ld -> retry once", page.status);
+        if (((page.status == 401 || page.status == 403) && page_is_js_gate(&page)) ||
+            page.status == 202 || page.status == 429 || page.status == 503) {
+            xsdk_log_write("page: response pending or blocked status=%ld bytes=%zu", page.status, page.size);
+            const char *reason = page.status == 202 ? "The server has not returned the page yet." :
+                                 page.status == 429 ? "Too many requests. Try again later." :
+                                 page.status == 503 ? "The server is temporarily unavailable." :
+                                 "The site requires browser verification.";
+            snprintf(nav->result, sizeof(nav->result), "HTTP %ld: %s", page.status, reason);
             free_page(&page);
-            search_challenge_pause();
-            if (!fetch_browser_page(address, address_capacity, try_www, browser_ca_file(),
-                                    &page, error, sizeof(error), &nav->downloaded)) {
-                memcpy(nav->effective_url, page.effective_url, sizeof(nav->effective_url));
-                nav->status = page.status;
-                xsdk_log_write("search: provider=ddg retry HTTP %ld bytes=%zu",
-                               page.status, page.size);
-            } else {
-                xsdk_log_write("search: provider=ddg retry failed: %s", error);
-                snprintf(nav->result, sizeof(nav->result), "Search unavailable: %s", error);
-                goto report;
-            }
-        }
-#endif
-        /* Заглушки «включите JavaScript» и временные лимиты.  Порядок:
-         * 1) 429/503 - одна пауза и повтор;
-         * 2) pspx: адрес без завершающего слэша отдаёт gate, со слэшем - форум;
-         * 3) pspx Security Check: решаем PoW (_gate_init/_gate_challenge);
-         * 4) DuckDuckGo anomaly: переходим на DDG Lite, затем на Bing. */
-#ifdef XB360_LEXBOR
-        if (!native_post && page_is_rate_limited(&page)) {
-            xsdk_log_write("rate: HTTP %ld url=%s -> пауза 4 с", page.status, address);
-            gate_pause_ms(4000);
-            refetch_page(address, address_capacity, try_www, &page, error, sizeof(error),
-                         nav, "rate: retry");
-        }
-        if (!native_post && page_is_js_gate(&page)) {
-            char next[BROWSER_URL_BYTES];
-            bool handled = false;
-            if (url_needs_trailing_slash(address, next, sizeof(next))) {
-                snprintf(address, sizeof(address), "%s", next);
-                if (refetch_page(address, address_capacity, try_www, &page, error, sizeof(error),
-                                 nav, "gate: retry with trailing slash") && !page_is_js_gate(&page))
-                    handled = true;
-            }
-            if (!handled && gate_page_is_pow(page.body, page.size)) {
-                char gate_error[192] = "";
-                xsdk_log_write("gate: PoW check status=%ld url=%s", page.status, address);
-                if (transport_gate_solve(page.effective_url[0] ? page.effective_url : address,
-                                        browser_ca_file(), gate_error, sizeof(gate_error)) == 0 &&
-                    refetch_page(address, address_capacity, try_www, &page, error, sizeof(error),
-                                 nav, "gate: solved, reload") && !page_is_js_gate(&page)) {
-                    handled = true;
-                } else {
-                    xsdk_log_write("gate: PoW failed %s", gate_error[0] ? gate_error : "still gated");
-                }
-            }
-            if (!handled && search_next_provider(address, next, sizeof(next))) {
-                snprintf(address, sizeof(address), "%s", next);
-                handled = refetch_page(address, address_capacity, try_www, &page, error,
-                                      sizeof(error), nav, "search: next provider");
-            }
-            js_gate_page = page_is_js_gate(&page);
-            if (js_gate_page)
-                xsdk_log_write("gate: page still needs JavaScript status=%ld bytes=%zu url=%s",
-                               page.status, page.size, address);
+            goto copy_address;
         }
 #endif
 #ifdef XB360_VIDEO
@@ -1203,6 +1023,8 @@ static void *navigate(void *context)
         unsigned free_mb = 0;
         const size_t layout_allowed = layout_allowed_bytes(layout_free_bytes(&free_mb));
         const bool memory_skipped = page.size > layout_allowed;
+        if (!text_mode && html_document)
+            nav->result[0] = 0;
         if (!text_mode && html_document && (page_ok || page.status >= 400) &&
             page.body && page.size && !memory_skipped) {
             /* WIP4: keep the original layout if JavaScript cannot paint. */
@@ -1279,9 +1101,22 @@ static void *navigate(void *context)
     xsdk_log_write("layout: begin nodes=%u prepass_images=%u html_bytes=%zu free=%uMB allowed=%zu",
                    nav->dom_nodes, nav->prepass_images, page.size, free_mb, layout_allowed);
     unsigned long long layout_started = monotonic_ms();
-    nav->layout = browser_layout_open_viewport(page.body, page.size, nav->effective_url,
-                load_layout_style, g_images_enabled ? load_layout_image : NULL,
-                nav->viewport_width, nav->viewport_height, &nav->image);
+    layout_resource_deadline = layout_started + 6000;
+#ifdef XB360_LEXBOR
+    render_html_with_links(page.body, page.size, nav->result, sizeof(nav->result), &nav->links);
+    if (page_ok && (scripts || site_mode)) {
+        struct page_resource_context context = {&page, &nav->links};
+        nav->live = live_markup_open(page.body, page.size, load_page_script, &context, nav->effective_url);
+        if (nav->live && !snapshot_layout(nav, nav->effective_url, true)) {
+            live_markup_close(nav->live);
+            nav->live = NULL;
+        }
+    }
+#endif
+    if (!nav->layout)
+        nav->layout = browser_layout_open_viewport(page.body, page.size, nav->effective_url,
+            load_layout_style, g_images_enabled ? load_layout_image : NULL,
+            nav->viewport_width, nav->viewport_height, &nav->image);
     nav->layout_ms = (unsigned)(monotonic_ms() - layout_started);
     if (atomic_load(&nav->cancel)) {
         free_page(&page);
@@ -1311,22 +1146,10 @@ static void *navigate(void *context)
                        hits, misses, entries, cached_bytes);
     }
 #endif
-#ifdef XB360_LEXBOR
-            if (page_ok && (scripts || site_mode)) {
-                struct page_resource_context context = {&page, &nav->links};
-                nav->live = live_markup_open(page.body, page.size, load_page_script, &context, nav->effective_url);
-                if (nav->live && !snapshot_layout(nav, nav->effective_url, true)) {
-                    live_markup_close(nav->live);
-                    nav->live = NULL;
-                }
-            }
-#endif
             if (nav->layout) {
-                render_html_with_links(page.body, page.size, nav->result, sizeof(nav->result), &nav->links);
                 if (page_ok)
                     snprintf(nav->result, sizeof(nav->result),
-                             "%sGraphics %u x %u. Left stick or D-pad: scroll.",
-                             js_gate_page ? "JS bot check: content may be missing. " : "",
+                             "Graphics %u x %u. Left stick or D-pad: scroll.",
                              nav->image.width, nav->image.height);
                 else {
                     xsdk_log_write("site: graphical HTTP error page, status=%ld", page.status);
@@ -1337,11 +1160,14 @@ static void *navigate(void *context)
             }
         }
         if (!text_mode && html_document) {
-            xsdk_log_write("layout: failed status=%ld bytes=%zu budget=%zu url=%s",
-                           page.status, page.size, layout_allowed, address);
-            snprintf(nav->result, sizeof(nav->result), "HTTP %ld: %s", page.status,
-                     memory_skipped ? "Page exceeds graphics memory budget." :
-                                      "Could not render the page.");
+            xsdk_log_write("layout: failed status=%ld bytes=%zu budget=%zu",
+                           page.status, page.size, layout_allowed);
+            if (memory_skipped || !nav->result[0])
+                snprintf(nav->result, sizeof(nav->result), "HTTP %ld: %s", page.status,
+                         memory_skipped ? "Page exceeds graphics memory budget." :
+                                          "The page has no visible content.");
+            else
+                xsdk_log_write("layout: showing text fallback");
             free_page(&page);
             goto copy_address;
         }
@@ -1388,7 +1214,7 @@ copy_address:
 #endif
     snprintf(nav->url, sizeof(nav->url), "%s%s%s%s%s", site_mode ? "site:" : "", scripts ? "js:" : "", text_mode ? "text:" : "", stream ? "stream:" : "", address);
 report:
-    if (!native_post) {
+    if (!native_form) {
         xsdk_log_write_bytes(nav->result, strlen(nav->result));
         xsdk_log_write_bytes("\n", 1);
     }
@@ -1788,56 +1614,19 @@ static bool pointer_in_image(const struct browser_pointer *pointer, struct media
  * курсора превращаются в координаты страницы вычитанием поля, а не через
  * media_fit с полями 30/188/58 — та схема осталась от 1220x664 внутри рамки и
  * именно из-за неё клики приходили мимо (`click: A missed at …`). */
-static bool page_point_of_pointer(const struct browser_pointer *pointer, unsigned *x, unsigned *y)
+static bool page_point_of_pointer(const struct browser_pointer *pointer, const struct browser_image *image,
+                                  unsigned *x, unsigned *y)
 {
     if (pointer->x < 0 || pointer->y < (int)g_display.page_offset_y)
         return false;
     const unsigned px = (unsigned)pointer->x;
     const unsigned py = (unsigned)(pointer->y - (int)g_display.page_offset_y);
-    if (px >= g_display.page_width || py >= g_display.page_height)
+    if (px >= g_display.page_width || py >= g_display.page_height || !image->width || !image->height)
         return false;
-    *x = px;
-    *y = py;
+    *x = (unsigned)((uint64_t)px * image->width / g_display.page_width);
+    *y = (unsigned)((uint64_t)py * image->height / g_display.page_height);
     return true;
 }
-
-#ifdef XB360_LAYOUT
-/* Прокрутка D-pad прячет курсор, но его последние координаты остаются. A должен
- * открыть ссылку в этой точке, иначе клик выглядит мёртвым. */
-static bool page_click_at_last_pointer(struct navigation *nav,
-                                       const struct browser_pointer *pointer,
-                                       unsigned width, unsigned height,
-                                       struct media_aspect aspect, bool *submit)
-{
-    (void)width; (void)height; (void)aspect;   /* страница во весь экран: поля не нужны */
-    if (!nav->image.pixels || !nav->layout)
-        return false;
-    unsigned x = 0, y = 0;
-    if (!page_point_of_pointer(pointer, &x, &y))
-        return false;
-    char href[BROWSER_URL_BYTES], target[BROWSER_URL_BYTES];
-    char id[16] = {0};
-    if (!browser_layout_click_target(nav->layout, x, y, href, sizeof(href), id, sizeof(id)))
-        return false;
-    const char *prefix = !strncmp(nav->url, "js:", 3) ? "js:" : "";
-    const char *base = nav->effective_url[0] ? nav->effective_url : NULL;
-    if (resolve_page_link(base, href, target, sizeof(target) - strlen(prefix)))
-        return false;
-    snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, target);
-    *submit = true;
-    xsdk_log_write("click: hidden pointer, following link at %u,%u", x, y);
-    return true;
-}
-#else
-static bool page_click_at_last_pointer(struct navigation *nav,
-                                       const struct browser_pointer *pointer,
-                                       unsigned width, unsigned height,
-                                       struct media_aspect aspect, bool *submit)
-{
-    (void)nav; (void)pointer; (void)width; (void)height; (void)aspect; (void)submit;
-    return false;
-}
-#endif
 
 static void draw_pointer(const struct browser_pointer *pointer, unsigned width, unsigned height)
 {
@@ -2241,7 +2030,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 panel = IMAGE_FULL;
                 image_hint_until = monotonic_ms() + 2000;
                 clear_image_frame = true;
-                xsdk_log_write("media: image viewer opened %s", nav->url);
+                xsdk_log_write("media: image viewer opened");
             }
             media_image_pending = false;
             if (site_pending) {
@@ -2266,11 +2055,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                decoded_imgs, nav->prepass_images, css_cnt, cache_hits,
                                cache_misses, cache_entries, cache_size);
                 if (!decoded_imgs && nav->prepass_images)
-                    xsdk_log_write("site: images=0 hint=check-mime-lazy-srcset-cache url=%s", nav->url);
+                    xsdk_log_write("site: images=0 hint=check-mime-lazy-srcset-cache");
                 if (!nav->status || nav->status < 200 || nav->status >= 300)
-                    xsdk_log_write("site: render failed url=%s reason=HTTP %ld", nav->url, nav->status);
+                    xsdk_log_write("site: render failed reason=HTTP %ld", nav->status);
                 else if (!nav->result[0])
-                    xsdk_log_write("site: render failed url=%s reason=empty", nav->url);
+                    xsdk_log_write("site: render failed reason=empty");
                 site_pending = false;
             }
         }
@@ -2583,7 +2372,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             /* Test68: A во время загрузки страницы не молчит — говорим, что происходит. */
             snprintf(page_hint, sizeof(page_hint), "Loading...  B cancels");
             page_hint_until = monotonic_ms() + 2000;
-            xsdk_log_write("input: A on page while loading url=%s", nav->url);
+            xsdk_log_write("input: A on page while loading");
         } else if (!working) {
 #ifdef XB360_LAYOUT
             const bool chrome_visible = !nav->layout || !nav->image.pixels;
@@ -2594,23 +2383,12 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 xsdk_log_write("input: A page pointer=%d aimed=%d at=%d,%d panel=%d",
                                pointer.visible ? 1 : 0, pointer_aimed ? 1 : 0,
                                pointer.x, pointer.y, (int)panel);
-                if (!pointer.visible) {
-                    /* Test63: скрытый курсор больше не открывает адресную строку
-                     * через клавиатуру.  A либо идёт по ссылке в последней точке,
-                     * либо открывает список ссылок, либо показывает подсказку. */
-                    if (pointer_aimed &&
-                        page_click_at_last_pointer(nav, &pointer, width, height,
-                                                   media_aspect, &submit)) {
-                        xsdk_log_write("click: A followed the link under the last cursor");
-                    } else {
-                        /* Test65: A больше не проваливается в PAGE LINKS.
-                         * Список ссылок — на Start (и в меню Y). */
-                        snprintf(page_hint, sizeof(page_hint),
-                                 "No link here. Right stick aims, Start opens links.");
-                        page_hint_until = monotonic_ms() + 2500;
-                        xsdk_log_write("click: A has no target (aimed=%d) links=%u",
-                                       pointer_aimed ? 1 : 0, nav->links.count);
-                    }
+                if (!pointer.visible && (!pointer_aimed || chrome_visible)) {
+                    snprintf(page_hint, sizeof(page_hint),
+                             "No link here. Right stick aims, Start opens links.");
+                    page_hint_until = monotonic_ms() + 2500;
+                    xsdk_log_write("click: A has no target (aimed=%d) links=%u",
+                                   pointer_aimed ? 1 : 0, nav->links.count);
                 } else if (chrome_visible && ui.address_visible && pointer.x >= PAGE_MARGIN && pointer.y >= 110 && pointer.y < 146) {
                     unsigned offset = (unsigned)(pointer.x - PAGE_MARGIN);
                     if (pointer.x >= (int)width - PAGE_MARGIN - 44) {
@@ -2628,7 +2406,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                         action = NEW_TAB;
                 } else if (nav->image.pixels) {
                     unsigned page_x = 0, page_y = 0;
-                    if (page_point_of_pointer(&pointer, &page_x, &page_y)) {
+                    if (page_point_of_pointer(&pointer, &nav->image, &page_x, &page_y)) {
 #ifdef XB360_LAYOUT
                         if (nav->layout) {
                             unsigned x = page_x, y = page_y;
@@ -2704,7 +2482,8 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                     strcpy(nav->url, href);
                                     submit = true;
                                 } else {
-                                    const char *prefix = !strncmp(nav->url, "js:", 3) ? "js:" : "";
+                                    const char *prefix = nav->live ? "site:js:" :
+                                        !strncmp(nav->url, "site:", 5) ? "site:" : "";
                                     const char *base = nav->effective_url[0] ? nav->effective_url : NULL;
                                     if (!resolve_page_link(base, href, target, sizeof(target) - strlen(prefix))) {
                                         snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, target);
@@ -2718,8 +2497,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                 snprintf(page_hint, sizeof(page_hint),
                                          "No link here. Start opens the link list.");
                                 page_hint_until = monotonic_ms() + 2500;
-                                xsdk_log_write("click: A missed at %u,%u links=%u",
-                                               x, y, nav->links.count);
+                                xsdk_log_write("click: A missed at %u,%u canvas=%ux%u scroll=%d links=%u",
+                                               x, y, nav->image.width, nav->image.height,
+                                               browser_layout_scroll_position(nav->layout), nav->links.count);
                             }
                         } else
 #endif
@@ -2959,8 +2739,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                     screen = last_browser_origin;
                 snprintf(page_hint, sizeof(page_hint), "Stopping the current load...  press A again");
                 page_hint_until = monotonic_ms() + 2500;
-                xsdk_log_write("input: navigation refused, worker still busy url=%s screen=%d",
-                               nav->url, (int)screen);
+                xsdk_log_write("input: navigation refused, worker still busy screen=%d", (int)screen);
             }
         }
         if (submit) {
@@ -2980,8 +2759,8 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             if (working && !strncmp(nav->url, "site:", 5)) {
                 site_pending = true;
                 site_started_ms = monotonic_ms();
-                xsdk_log_write("site: navigation started t=%llu url=%s",
-                               (unsigned long long)site_started_ms, nav->url + 5);
+                xsdk_log_write("site: navigation started t=%llu",
+                               (unsigned long long)site_started_ms);
             }
             if (working && action == PREVIOUS)
                 --tab->history.current;
@@ -3003,7 +2782,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 nav->status = 0;
                 index_page(&scroll, nav->result, columns);
                 if (site_pending) {
-                    xsdk_log_write("site: render failed url=%s reason=start_navigation", nav->url);
+                    xsdk_log_write("site: render failed reason=start_navigation");
                     site_pending = false;
                 }
             }
