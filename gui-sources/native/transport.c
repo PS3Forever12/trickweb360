@@ -752,6 +752,9 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
     status = configure_easy(curl, url, ca_file, kind, page, &response, details, &headers);
     if (status == CURLE_OK && request)
         status = configure_web_request(curl, request, &mime);
+    if (status == CURLE_OK && request && !request->script_origin &&
+        !strncasecmp(url, "https://", 8))
+        status = curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
     if (status == CURLE_OK && request && request->headers) {
         status = append_script_headers(&headers, request->headers);
         if (status == CURLE_OK)
