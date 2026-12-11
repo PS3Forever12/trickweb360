@@ -6,7 +6,7 @@
 enum { PAGE_SCRIPT_HTML_LIMIT = 128 * 1024 };
 void browser_run_scripts(lxb_html_document_t *document, browser_resource_loader load, void *context);
 struct script_run;
-struct script_run *browser_script_start(lxb_html_document_t *document, browser_resource_loader load, void *context);
+struct script_run *browser_script_start(lxb_html_document_t *document, browser_resource_loader load, void *context, const char *address);
 bool browser_script_click(struct script_run *run, const char *id);
 bool browser_script_timer_due(const struct script_run *run);
 bool browser_script_tick(struct script_run *run);

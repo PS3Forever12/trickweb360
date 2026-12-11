@@ -659,7 +659,7 @@ struct live_markup {
     struct script_run *scripts;
 };
 
-struct live_markup *live_markup_open(const char *html, size_t length, browser_resource_loader load, void *context)
+struct live_markup *live_markup_open(const char *html, size_t length, browser_resource_loader load, void *context, const char *address)
 {
     if (!html || !length || length >= LAYOUT_MARKUP_LIMIT)
         return NULL;
@@ -672,7 +672,7 @@ struct live_markup *live_markup_open(const char *html, size_t length, browser_re
         live_markup_close(page);
         return NULL;
     }
-    page->scripts = browser_script_start(page->document, load, context);
+    page->scripts = browser_script_start(page->document, load, context, address);
     if (!page->scripts) {
         live_markup_close(page);
         return NULL;

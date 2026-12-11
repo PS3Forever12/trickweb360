@@ -1,4 +1,7 @@
 #include "page_script.h"
+#include "fetch.h"
+#include "fetch_bootstrap.h"
+#include "certificates.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -36,6 +39,7 @@ struct script_run {
     JSRuntime *runtime;
     JSContext *context;
     JSValue dispatch;
+    struct script_fetch *fetch;
     bool changed;
     uint32_t next_timer;
     struct script_timer timers[TIMER_CAPACITY];
@@ -355,7 +359,7 @@ static void clear_all_timers(struct script_run *run)
 }
 
 static struct script_run *run_scripts(lxb_html_document_t *document, browser_resource_loader load,
-                                      void *context, bool live)
+                                      void *context, bool live, const char *address)
 {
     struct { size_t start, size; int type; } scripts[SCRIPT_LIMIT];
     size_t count = 0, used = 0, external = 0;
@@ -577,6 +581,16 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         "        if(immediate)break;}"
         "      if(stopped)break;}}finally{event.currentTarget=null;}};"
         "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle,__getAttr,__setAttr,__removeAttr);";
+    if (live) {
+        run->fetch = script_fetch_open(ctx, address, browser_ca_file());
+        if (run->fetch) {
+            JSValue result = JS_Eval(ctx, FETCH_BOOTSTRAP, sizeof(FETCH_BOOTSTRAP) - 1,
+                                     "<fetch>", JS_EVAL_TYPE_GLOBAL);
+            if (JS_IsException(result))
+                free_exception(ctx);
+            JS_FreeValue(ctx, result);
+        }
+    }
     JSValue ready = JS_Eval(ctx, setup, sizeof(setup) - 1, "<dom>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(ready)) {
         free_exception(ctx);
@@ -611,6 +625,7 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
         return run;
     }
     JS_FreeValue(ctx, ready);
+    script_fetch_close(run->fetch);
     clear_all_timers(run);
     JS_FreeContext(ctx);
     JS_FreeRuntime(runtime);
@@ -620,12 +635,12 @@ static struct script_run *run_scripts(lxb_html_document_t *document, browser_res
 
 void browser_run_scripts(lxb_html_document_t *document, browser_resource_loader load, void *context)
 {
-    run_scripts(document, load, context, false);
+    run_scripts(document, load, context, false, NULL);
 }
 
-struct script_run *browser_script_start(lxb_html_document_t *document, browser_resource_loader load, void *context)
+struct script_run *browser_script_start(lxb_html_document_t *document, browser_resource_loader load, void *context, const char *address)
 {
-    return run_scripts(document, load, context, true);
+    return run_scripts(document, load, context, true, address);
 }
 
 bool browser_script_click(struct script_run *run, const char *id)
@@ -688,6 +703,8 @@ bool browser_script_timer_due(const struct script_run *run)
 {
     if (!run)
         return false;
+    if (script_fetch_ready(run->fetch) || JS_IsJobPending(run->runtime))
+        return true;
     const uint64_t now = now_ms();
     for (unsigned i = 0; i < TIMER_CAPACITY; ++i)
         if (run->timers[i].id && run->timers[i].due <= now)
@@ -707,6 +724,15 @@ bool browser_script_tick(struct script_run *run)
     run->dom_calls = DOM_CALL_LIMIT;
     run->changed = false;
     JSContext *ctx = run->context;
+    script_fetch_poll(run->fetch);
+    for (unsigned i = 0; i < JOB_LIMIT && !interrupt(ctx, run); ++i) {
+        JSContext *job = NULL;
+        int status = JS_ExecutePendingJob(run->runtime, &job);
+        if (status < 0 && job)
+            free_exception(job);
+        if (status <= 0)
+            break;
+    }
     for (unsigned count = 0; count < TIMER_BATCH && !interrupt(ctx, run); ++count) {
         struct script_timer *next = NULL;
         for (unsigned i = 0; i < TIMER_CAPACITY; ++i) {
@@ -749,6 +775,7 @@ void browser_script_close(struct script_run *run)
     if (!run)
         return;
     JS_UpdateStackTop(run->runtime);
+    script_fetch_close(run->fetch);
     clear_all_timers(run);
     JS_FreeValue(run->context, run->dispatch);
     JS_FreeContext(run->context);

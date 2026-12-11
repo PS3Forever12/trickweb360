@@ -45,7 +45,7 @@ char *render_html_scripted_markup(const char *html, size_t length, size_t *writt
                                   browser_resource_loader load, void *context);
 
 struct live_markup;
-struct live_markup *live_markup_open(const char *html, size_t length, browser_resource_loader load, void *context);
+struct live_markup *live_markup_open(const char *html, size_t length, browser_resource_loader load, void *context, const char *address);
 char *live_markup_snapshot(struct live_markup *page, size_t *written);
 bool live_markup_timer_due(const struct live_markup *page);
 bool live_markup_tick(struct live_markup *page);

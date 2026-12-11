@@ -22,6 +22,9 @@
 #endif
 #include "transport.h"
 #include "renderer.h"
+#ifdef XB360_LEXBOR
+#include "fetch.h"
+#endif
 #include "certificates.h"
 
 #include <stdbool.h>
@@ -794,7 +797,7 @@ static void *navigate(void *context)
             "<p><a href=\"about:video-hd\">Play MP4 720p with sound</a></p>"
             "<p><a href=\"about:test34\">Open the QuickJS demo</a></p>"
             "<p class=\"bottom\">Scrolled to the bottom.</p>";
-        nav->live = live_markup_open(html, sizeof(html) - 1, NULL, NULL);
+        nav->live = live_markup_open(html, sizeof(html) - 1, NULL, NULL, NULL);
         if (!nav->live || !snapshot_layout(nav, nav->url, false))
             nav->layout = browser_layout_open(html, sizeof(html) - 1, nav->url, NULL, NULL, &nav->image);
         snprintf(nav->result, sizeof(nav->result), "%s", nav->layout ?
@@ -1257,7 +1260,7 @@ static void *navigate(void *context)
 #ifdef XB360_LEXBOR
             if (page_ok && (scripts || site_mode)) {
                 struct page_resource_context context = {&page, &nav->links};
-                nav->live = live_markup_open(page.body, page.size, load_page_script, &context);
+                nav->live = live_markup_open(page.body, page.size, load_page_script, &context, nav->effective_url);
                 if (nav->live && !snapshot_layout(nav, nav->effective_url, true)) {
                     live_markup_close(nav->live);
                     nav->live = NULL;
@@ -3309,6 +3312,9 @@ int main(void)
     live_markup_close(nav.live);
 #endif
     browser_image_release(&nav.image);
+#ifdef XB360_LEXBOR
+    script_fetch_shutdown();
+#endif
     if (network)
         transport_stop();
     copy_log_to_trickweb();
