@@ -218,8 +218,8 @@ unicode-range и отдать в `TextMetrics`. Проверка: habr (Fira San
 * **Только AltiVec/VMX, VSX запрещено.** После любой сборки:
   `powerpc-xsdk-elf-objdump -d build-release/TrickWeb360 | grep -cE '\b(lxv|stxv|xxswapd|lxvd2x|xxpermdi) '`
   должно дать 0.
-* Новые зависимости — только с совместимой лицензией (наш код CC BY-NC 4.0, зависимости под своими;
-  GPL-компоненты не приносить), с файлом `LICENSES/LICENSE.<Name>.<лицензия>.txt`.
+* Собственный код — GPL-2.0-only. Новые зависимости сохраняют исходную лицензию
+  и уведомления. Проверяй совместимость и дополняй `LICENSES/THIRD-PARTY.md`.
 * Bare-metal ограничения: нет `std::filesystem`, не опираться на locale/iostream, проверять возвраты
   C API (htmlayout при внутреннем исключении возвращает **NULL**, а не падает), не забывать, что
   `resolve_page_link` возвращает 0 при успехе.

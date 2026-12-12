@@ -2,13 +2,15 @@
 
 Полные тексты — в этой папке (`LICENSES/`). Здесь — что где лежит и что
 придётся сделать, если вы распространяете сборку дальше. Собственный код
-проекта — GPL-2.0-only (см. `../LICENSE`, `../NOTICE`).
+проекта — GPL-2.0-only (см. `../LICENSE`, `../NOTICE`). Архивный текст CC BY-NC 4.0
+сохранён для прежних релизов проекта.
 
 | компонент | лицензия | где лежит в дереве | файл текста | что требуется от распространяющего |
 |---|---|---|---|---|
 | FFmpeg (в сборке `--disable-gpl`, декодеры h264/aac, демуксеры mov/mpegts) | LGPL-2.1-or-later | `deps/ffmpeg-test36` (сборка: `xenon-libs/media`) | `LICENSE.FFmpeg.LGPL-2.1-or-later.txt` | сохранить LGPL-условия; дать исходники и скрипты сборки, чтобы можно было перелинковать (мы публикуем и то, и другое) |
 | libmpeg2-альт: h264bsd (AOSP + модификации) | Apache-2.0 | `deps/h264bsd` | `LICENSE.h264bsd.Apache-2.0.txt` | сохранить NOTICE/текст лицензии |
 | Lexbor (парсер HTML, prepass) | Apache-2.0 | `deps/lexbor` | `LICENSE.Lexbor.Apache-2.0.txt` | сохранить текст лицензии |
+| htmlayout (действующий бэкенд браузера на P0) | MIT | `deps/htmlayout` | `LICENSE.HtmlLayout.MIT.txt` | сохранить уведомление |
 | litehtml (CSS/layout/paint) | BSD-3 | `deps/litehtml` | `LICENSE.litehtml.BSD-3.txt` | сохранять уведомления об авторском праве |
 | Gumbo (внутри litehtml) | Apache-2.0 | `deps/litehtml/src/gumbo` | `LICENSE.gumbo.Apache-2.0.txt` | сохранить текст лицензии |
 | QuickJS-NG (JS) | MIT | `deps/quickjs` | `LICENSE.QuickJS.MIT.txt` | сохранить уведомление |
