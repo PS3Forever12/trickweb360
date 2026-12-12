@@ -107,6 +107,7 @@ units=(
     content/handlers/html/imagemap content/handlers/html/interaction
     content/handlers/html/object content/handlers/html/redraw_border
     content/handlers/html/script content/handlers/html/textselection
+    content/handlers/javascript/none/none
     desktop/browser_history desktop/frames desktop/selection desktop/knockout desktop/bitmap
     desktop/plot_style desktop/system_colour desktop/gui_factory desktop/netsurf
     desktop/version desktop/page-info desktop/textinput desktop/print desktop/save_text desktop/searchweb desktop/download
