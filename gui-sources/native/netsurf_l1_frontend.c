@@ -6,6 +6,8 @@
 #include "netsurf/misc.h"
 #include "netsurf/netsurf.h"
 #include "desktop/gui_table.h"
+#include "desktop/gui_internal.h"
+#include "utils/nsoption.h"
 
 enum { job_capacity = 128 };
 
@@ -99,6 +101,32 @@ nserror browser_netsurf_l1_register(struct gui_window_table *window,
         .bitmap = bitmap, .layout = layout
     };
     const nserror error = netsurf_register(&frontend);
-    registered = error == NSERROR_OK;
-    return error;
+    if (error != NSERROR_OK)
+        return error;
+    if (guit != &frontend)
+        return NSERROR_INIT_FAILED;
+    registered = 1;
+    return NSERROR_OK;
+}
+
+
+nserror browser_netsurf_l1_start(struct gui_window_table *window,
+    struct gui_fetch_table *fetch, struct gui_bitmap_table *bitmap,
+    struct gui_layout_table *layout)
+{
+    if (guit)
+        return NSERROR_INIT_FAILED;
+
+    nserror error = nsoption_init(NULL, NULL, NULL);
+    if (error != NSERROR_OK)
+        return error;
+
+    nsoption_set_uint(disc_cache_size, 0);
+    error = browser_netsurf_l1_register(window, fetch, bitmap, layout);
+    if (error != NSERROR_OK) {
+        nsoption_finalise(NULL, NULL);
+        return error;
+    }
+
+    return netsurf_init(NULL);
 }

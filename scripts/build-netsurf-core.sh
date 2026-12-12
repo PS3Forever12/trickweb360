@@ -8,12 +8,14 @@ sources=$(realpath -m "${NETSURF_DEPS_DIR:-${DEPS:-$root/deps}/netsurf-p0}")
 sdk="${XSDK_SOURCE_DIR:-${DEPS:-$root/deps}/xsdk}"
 toolchain="${XSDK_TOOLCHAIN:-$root/xsdk-gcc}"
 cross="${CROSS_COMPILE:-$toolchain/bin/powerpc-xsdk-elf-}"
+zlib_include="${ZLIB_INCLUDE_DIR:-${XENON_LIBS:-$root/xenon-libs}/zlib-ng/include}"
 netsurf="$sources/netsurf"
 nsutils="$sources/libnsutils"
 revision=4f0b88241304d97e10c363b81f3cf959404da82b
 
 test -f "$prefix/lib/libnetsurf-layout.a" || { echo 'Build NetSurf P0 first' >&2; exit 1; }
 test -f "$sdk/include/netinet/in.h" || { echo 'Set XSDK_SOURCE_DIR to the XSDK checkout' >&2; exit 1; }
+test -f "$zlib_include/zlib.h" || { echo 'Set ZLIB_INCLUDE_DIR to the Xenon zlib headers' >&2; exit 1; }
 
 if [[ ! -d "$nsutils/.git" ]]; then
     git init -q "$nsutils"
@@ -22,10 +24,31 @@ fi
 if ! git -C "$nsutils" cat-file -e "$revision^{commit}" 2>/dev/null; then
     git -C "$nsutils" fetch --depth 1 origin "$revision"
 fi
+expected_netsurf=dccab3d3ac9ab76e3b8c12aec0f9923687401551
+actual_netsurf=$(git -C "$netsurf" rev-parse HEAD)
+if [[ "$actual_netsurf" != "$expected_netsurf" ]]; then
+    printf 'NetSurf pin mismatch: expected %s, got %s\n' "$expected_netsurf" "$actual_netsurf" >&2
+    exit 1
+fi
+printf 'NetSurf HEAD: %s\n' "$actual_netsurf"
 git -C "$nsutils" switch --detach "$revision"
+printf 'libnsutils HEAD: %s\n' "$(git -C "$nsutils" rev-parse HEAD)"
+
+
+utf8proc="$sources/utf8proc"
+utf8proc_revision=a1b99daa2a3393884220264c927a48ba1251a9c6
+if [[ ! -d "$utf8proc/.git" ]]; then
+    git init -q "$utf8proc"
+    git -C "$utf8proc" remote add origin https://github.com/JuliaStrings/utf8proc.git
+fi
+if ! git -C "$utf8proc" cat-file -e "$utf8proc_revision^{commit}" 2>/dev/null; then
+    git -C "$utf8proc" fetch --depth 1 origin "$utf8proc_revision"
+fi
+git -C "$utf8proc" switch --detach "$utf8proc_revision"
 
 object_dir="$prefix/core-objects"
 mkdir -p "$object_dir"
+(cd "$netsurf"; perl tools/git-testament.pl "$netsurf" "$object_dir/testament.h")
 objects=()
 compile() {
     local source=$1 name=$2
@@ -35,25 +58,41 @@ compile() {
         -ffunction-sections -fdata-sections \
         '-DNETSURF_BUILTIN_LOG_FILTER="level:WARNING"' \
         '-DNETSURF_BUILTIN_VERBOSE_FILTER="level:VERBOSE"' \
-        -I"$netsurf" -I"$netsurf/include" -I"$netsurf/content/handlers" \
-        -I"$prefix/include" -I"$nsutils/include" -isystem "$sdk/include" \
+        -I"$object_dir" -I"$netsurf" -I"$netsurf/include" -I"$netsurf/content/handlers" \
+        -I"$prefix/include" -I"$nsutils/include" -I"$utf8proc" -isystem "$zlib_include" -isystem "$sources/libiconv-1.18/include" -isystem "$sdk/include" \
         -c "$source" -o "$object"
     objects+=("$object")
 }
 
 units=(
-    utils/log
+    utils/log utils/nsoption utils/corestrings utils/talloc utils/file
+    utils/messages utils/nscolour utils/time utils/url utils/utf8 utils/utils
+    utils/ssl_certs utils/libdom utils/hashtable utils/idna
+    utils/useragent utils/nsurl/nsurl utils/nsurl/parse utils/punycode
+    utils/http/cache-control utils/http/content-type utils/http/generics
+    utils/http/parameter utils/http/primitives utils/http/content-disposition
     content/content content/hlcache content/llcache content/no_backing_store content/content_factory
+    content/textsearch content/fetch content/mimesniff
+    content/fetchers/data content/fetchers/resource
     content/handlers/css/css content/handlers/css/select content/handlers/css/hints
     content/handlers/css/internal content/handlers/css/dump content/handlers/image/image_cache
+    content/handlers/image/image content/handlers/text/textplain
     content/handlers/html/css content/handlers/html/html content/handlers/html/redraw
     content/handlers/html/form
     desktop/scrollbar desktop/textarea desktop/browser_window
-    desktop/system_colour desktop/gui_factory desktop/netsurf
+    content/handlers/html/box_textarea content/handlers/html/box_special content/handlers/html/css_fetcher
+    content/handlers/html/dom_event content/handlers/html/forms
+    content/handlers/html/imagemap content/handlers/html/interaction
+    content/handlers/html/object content/handlers/html/redraw_border
+    content/handlers/html/script content/handlers/html/textselection
+    desktop/browser_history desktop/frames desktop/selection desktop/knockout desktop/bitmap
+    desktop/plot_style desktop/system_colour desktop/gui_factory desktop/netsurf
+    desktop/version desktop/page-info desktop/textinput desktop/print desktop/save_text desktop/searchweb desktop/download
 )
 for unit in "${units[@]}"; do
     compile "$netsurf/$unit.c" "${unit//\//_}"
 done
+compile "$utf8proc/utf8proc.c" utf8proc
 compile "$nsutils/src/time.c" libnsutils_time
 compile "$nsutils/src/base64.c" libnsutils_base64
 compile "$root/gui-sources/native/netsurf_l1_frontend.c" netsurf_l1_frontend
