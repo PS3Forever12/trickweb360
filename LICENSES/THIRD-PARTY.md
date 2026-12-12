@@ -39,6 +39,7 @@
 | libcss (NetSurf) | MIT | `deps/netsurf-p0/libcss` | `LICENSE.libcss.MIT.txt` | сохранить уведомление |
 | libdom (NetSurf) | MIT | `deps/netsurf-p0/libdom` | `LICENSE.libdom.MIT.txt` | сохранить уведомление |
 | NetSurf layout | GPL-2.0-only | `deps/netsurf-p0/netsurf` | `LICENSE.NetSurf.GPL-2.0.txt` | сохранить уведомления и предоставить соответствующие исходники при распространении |
+| libnsutils (NetSurf) | MIT | `deps/netsurf-p0/libnsutils` | `LICENSE.libnsutils.MIT.txt` | сохранить уведомление |
 | GNU libiconv | LGPL-2.1-or-later для библиотеки | `deps/netsurf-p0/libiconv-1.18` | `LICENSE.libiconv.LGPL-2.1.txt` | сохранить уведомления и соблюдать условия LGPL при перераспространении |
 
 ## Известные отклонения
