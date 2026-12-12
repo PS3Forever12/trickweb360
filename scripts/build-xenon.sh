@@ -8,7 +8,7 @@ sources=$(realpath -m "${NETSURF_DEPS_DIR:-${DEPS:-$root/deps}/netsurf-p0}")
 toolchain="${XSDK_TOOLCHAIN:-$root/xsdk-gcc}"
 cross="${CROSS_COMPILE:-$toolchain/bin/powerpc-xsdk-elf-}"
 jobs="${JOBS:-4}"
-export PATH="${HOST_TOOLS_DIR:-$root/host-tools/bin}:$PATH"
+export PATH="${HOST_TOOLS_DIR:-$root/host-tools/usr/bin}:$root/host-tools/bin:$PATH"
 export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
 unset PKG_CONFIG_PATH
 
@@ -66,14 +66,16 @@ make_library libcss "$target_flags"
 make_library libdom "$target_flags" WITH_EXPAT_BINDING=no WITH_LIBXML_BINDING=no WITH_HUBBUB_BINDING=yes
 
 layout_include="$prefix/layout-include"
-mkdir -p "$layout_include" "$prefix/obj"
+mkdir -p "$layout_include/dom/bindings" "$prefix/obj"
+# Fallback for the pinned Hubbub binding headers, after the installed headers.
+ln -sfnT "$sources/libdom/bindings/hubbub" "$layout_include/dom/bindings/hubbub"
 netsurf="$sources/netsurf"
 objects=()
 for unit in box_construct box_inspect box_manipulate box_normalise font layout layout_flex table; do
     object="$prefix/obj/$unit.o"
     "${cross}gcc" -std=gnu11 -O2 -mcpu=cell -mno-vsx -DNDEBUG -D_DEFAULT_SOURCE \
-        '-DNETSURF_BUILTIN_LOG_FILTER="(level:WARNING || cat:jserrors)"' \
-        '-DNETSURF_BUILTIN_VERBOSE_FILTER="(level:VERBOSE || cat:jserrors)"' \
+        '-DNETSURF_BUILTIN_LOG_FILTER="level:WARNING"' \
+        '-DNETSURF_BUILTIN_VERBOSE_FILTER="level:VERBOSE"' \
         -I"$root/xenon-libs/compat" -I"$prefix/include" -I"$layout_include" \
         -I"$netsurf" -I"$netsurf/include" -I"$netsurf/content/handlers" \
         -c "$netsurf/content/handlers/html/$unit.c" -o "$object"
