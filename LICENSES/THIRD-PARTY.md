@@ -39,6 +39,8 @@
 | libcss (NetSurf) | MIT | `deps/netsurf-p0/libcss` | `LICENSE.libcss.MIT.txt` | сохранить уведомление |
 | libdom (NetSurf) | MIT | `deps/netsurf-p0/libdom` | `LICENSE.libdom.MIT.txt` | сохранить уведомление |
 | NetSurf layout | GPL-2.0-only | `deps/netsurf-p0/netsurf` | `LICENSE.NetSurf.GPL-2.0.txt` | сохранить уведомления и предоставить соответствующие исходники при распространении |
+| libnspsl (NetSurf) | MIT | `deps/netsurf-p0/libnspsl` | `LICENSE.libnspsl.MIT.txt` | сохранить уведомление |
+| Public Suffix List (данные libnspsl) | MPL-2.0 | `public_suffix_list.dat` в libnspsl | `LICENSE.PublicSuffixList.MPL-2.0.txt` | сохранить условия распространения списка |
 | libnsutils (NetSurf) | MIT | `deps/netsurf-p0/libnsutils` | `LICENSE.libnsutils.MIT.txt` | сохранить уведомление |
 | utf8proc | MIT с уведомлениями данных Unicode | `deps/netsurf-p0/utf8proc` | `LICENSE.utf8proc.MIT.txt` | сохранить уведомления |
 | GNU libiconv | LGPL-2.1-or-later для библиотеки | `deps/netsurf-p0/libiconv-1.18` | `LICENSE.libiconv.LGPL-2.1.txt` | сохранить уведомления и соблюдать условия LGPL при перераспространении |

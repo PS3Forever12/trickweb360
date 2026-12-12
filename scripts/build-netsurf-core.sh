@@ -46,12 +46,33 @@ if ! git -C "$utf8proc" cat-file -e "$utf8proc_revision^{commit}" 2>/dev/null; t
 fi
 git -C "$utf8proc" switch --detach "$utf8proc_revision"
 
+nspsl="$sources/libnspsl"
+nspsl_revision=fb372b56cc83b81143c677fee526c91c399596ae
+if [[ ! -d "$nspsl/.git" ]]; then
+    git init -q "$nspsl"
+    git -C "$nspsl" remote add origin https://github.com/netsurf-browser/libnspsl.git
+fi
+if ! git -C "$nspsl" cat-file -e "$nspsl_revision^{commit}" 2>/dev/null; then
+    git -C "$nspsl" fetch --depth 1 origin "$nspsl_revision"
+fi
+git -C "$nspsl" switch --detach "$nspsl_revision"
+make -C "$nspsl" -j"${JOBS:-4}" install PREFIX="$prefix" HOST=powerpc-xsdk-elf \
+    CC="${cross}gcc" AR="${cross}ar" RANLIB="${cross}ranlib" \
+    OPTCFLAGS='-O2 -mcpu=cell -mno-vsx -DNDEBUG'
+
 object_dir="$prefix/core-objects"
 mkdir -p "$object_dir"
 (cd "$netsurf"; perl tools/git-testament.pl "$netsurf" "$object_dir/testament.h")
+# Patch copies of selected TUs so the pinned upstream tree stays clean.
+overlay="$object_dir/overlay"
+for unit in content/fetch.c desktop/gui_factory.c desktop/browser_window.c content/urldb.c utils/file.c; do
+    install -D -m 644 "$netsurf/$unit" "$overlay/$unit"
+done
+(cd "$overlay"; patch -p1 < "$root/scripts/patches/netsurf-p1-memory-only.patch")
 objects=()
 compile() {
     local source=$1 name=$2
+    shift 2
     printf 'COMPILE %s\n' "$name"
     local object="$object_dir/$name.o"
     "${cross}gcc" -std=gnu11 -O2 -mcpu=cell -mno-vsx -DNDEBUG -D_DEFAULT_SOURCE \
@@ -60,17 +81,18 @@ compile() {
         '-DNETSURF_BUILTIN_VERBOSE_FILTER="level:VERBOSE"' \
         -I"$object_dir" -I"$netsurf" -I"$netsurf/include" -I"$netsurf/content/handlers" \
         -I"$prefix/include" -I"$nsutils/include" -I"$utf8proc" -isystem "$zlib_include" -isystem "$sources/libiconv-1.18/include" -isystem "$sdk/include" \
-        -c "$source" -o "$object"
+        "$@" -c "$source" -o "$object"
     objects+=("$object")
 }
 
 units=(
     utils/log utils/nsoption utils/corestrings utils/talloc utils/file
     utils/messages utils/nscolour utils/time utils/url utils/utf8 utils/utils
-    utils/ssl_certs utils/libdom utils/hashtable utils/idna
+    utils/ssl_certs utils/libdom utils/hashtable utils/idna utils/bloom
     utils/useragent utils/nsurl/nsurl utils/nsurl/parse utils/punycode
     utils/http/cache-control utils/http/content-type utils/http/generics
     utils/http/parameter utils/http/primitives utils/http/content-disposition
+    utils/http/strict-transport-security
     content/content content/hlcache content/llcache content/no_backing_store content/content_factory
     content/textsearch content/fetch content/mimesniff
     content/fetchers/data content/fetchers/resource
@@ -90,8 +112,16 @@ units=(
     desktop/version desktop/page-info desktop/textinput desktop/print desktop/save_text desktop/searchweb desktop/download
 )
 for unit in "${units[@]}"; do
-    compile "$netsurf/$unit.c" "${unit//\//_}"
+    source="$netsurf/$unit.c"
+    if [[ -f "$overlay/$unit.c" ]]; then
+        source="$overlay/$unit.c"
+    fi
+    compile "$source" "${unit//\//_}"
 done
+compat="$root/xenon-libs/compat"
+compile "$overlay/content/urldb.c" content_urldb \
+    -include "$compat/netsurf_inet.h" -Dinet_pton=trickweb360_inet_pton -Dinet_aton=trickweb360_inet_aton
+compile "$compat/netsurf_inet.c" netsurf_inet
 compile "$utf8proc/utf8proc.c" utf8proc
 compile "$nsutils/src/time.c" libnsutils_time
 compile "$nsutils/src/base64.c" libnsutils_base64
