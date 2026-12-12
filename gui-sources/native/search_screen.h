@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef SEARCH_SCREEN_H
 #define SEARCH_SCREEN_H
 

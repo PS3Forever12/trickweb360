@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Кросс-сборка библиотек, которые TrickWeb360 линкует как готовые .a
 # (в отличие от deps/, где CMake собирает всё сам).
 # requires: DEPS, XENON_LIBS, XSDK_TOOLCHAIN из окружения build-all.sh

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "home_screen.h"
 
 #include <stdint.h>

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "ui_test.h"
 #include "../media_fit.h"
 #include "xsdk/gpu.h"

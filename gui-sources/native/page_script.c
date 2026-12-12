@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "page_script.h"
 #include "page_dom_bootstrap.h"
 #include "form_submission.h"

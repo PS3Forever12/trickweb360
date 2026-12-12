@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef XB360_CHARSET_H
 #define XB360_CHARSET_H
 

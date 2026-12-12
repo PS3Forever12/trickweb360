@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef TRICK_FETCH_BOOTSTRAP_H
 #define TRICK_FETCH_BOOTSTRAP_H
 

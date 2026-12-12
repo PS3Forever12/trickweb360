@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef XB360_AUDIO_WAV_H
 #define XB360_AUDIO_WAV_H
 

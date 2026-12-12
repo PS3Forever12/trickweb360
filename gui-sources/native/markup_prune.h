@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef XB360_MARKUP_PRUNE_H
 #define XB360_MARKUP_PRUNE_H
 

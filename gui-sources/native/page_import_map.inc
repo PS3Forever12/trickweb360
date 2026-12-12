@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 enum { IMPORT_MAP_BYTES = 16 * 1024, IMPORT_MAP_ENTRIES = 48 };
 
 struct import_mapping {

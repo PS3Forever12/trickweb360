@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "ui.h"
 #include "../image_view.h"
 #include "xsdk/text.h"

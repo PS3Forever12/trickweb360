@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef XB360_VIDEO_HLS_H
 #define XB360_VIDEO_HLS_H
 

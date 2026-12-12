@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /* Lexbor owns every handle until the document closes, including detached nodes. */
 static lxb_dom_node_t *dom_handle(struct script_run *run, const char *key)
 {

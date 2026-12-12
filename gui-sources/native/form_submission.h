@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef TRICKWEB360_FORM_SUBMISSION_H
 #define TRICKWEB360_FORM_SUBMISSION_H
 

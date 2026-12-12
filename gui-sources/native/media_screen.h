@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef MEDIA_SCREEN_H
 #define MEDIA_SCREEN_H
 

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef XB360_IMAGE_VIEW_H
 #define XB360_IMAGE_VIEW_H
 #include "image_decode.h"

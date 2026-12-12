@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "form_submission.h"
 
 #include <stdlib.h>

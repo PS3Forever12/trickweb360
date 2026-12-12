@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef SITE_SCREEN_H
 #define SITE_SCREEN_H
 

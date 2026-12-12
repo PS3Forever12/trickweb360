@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "search_screen.h"
 #include <pthread.h>
 #include <stdint.h>

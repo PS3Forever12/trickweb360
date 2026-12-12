@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "aac_decode.h"
 
 #include <libavcodec/avcodec.h>

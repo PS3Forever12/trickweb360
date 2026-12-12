@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "image_decode.h"
 
 #include <ctype.h>

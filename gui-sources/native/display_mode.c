@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "display_mode.h"
 
 #include <stdio.h>

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "markup_prune.h"
 
 #include <ctype.h>

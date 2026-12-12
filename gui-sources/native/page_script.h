@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef XB360_PAGE_SCRIPT_H
 #define XB360_PAGE_SCRIPT_H
 #include <lexbor/html/interfaces/document.h>

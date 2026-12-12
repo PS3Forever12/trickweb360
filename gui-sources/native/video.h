@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef IE360_VIDEO_H
 #define IE360_VIDEO_H
 

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "transport.h"
 #include "renderer.h"
 #include "charset.h"

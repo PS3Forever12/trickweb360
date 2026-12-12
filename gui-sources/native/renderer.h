@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef IE360_RENDERER_H
 #define IE360_RENDERER_H
 

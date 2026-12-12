@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef TRICK_PAGE_DOM_BOOTSTRAP_H
 #define TRICK_PAGE_DOM_BOOTSTRAP_H
 

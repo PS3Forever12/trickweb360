@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd)
 deps_dir=${DEPS:-"$script_dir/../deps"}

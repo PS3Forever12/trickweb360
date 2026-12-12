@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef XB360_DISPLAY_MODE_H
 #define XB360_DISPLAY_MODE_H
 
