@@ -2635,6 +2635,11 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                         !strncmp(nav->url, "site:", 5) ? "site:" : "";
                                     const char *base = nav->effective_url[0] ? nav->effective_url : NULL;
                                     if (!resolve_page_link(base, href, target, sizeof(target) - strlen(prefix))) {
+                                        /* L2 signoff: успешный клик A по ссылке должен быть виден
+                                         * в журнале так же, как промах. Строка только дополняет
+                                         * лог, на навигацию не влияет. */
+                                        xsdk_log_write("click: A href=%.96s target=%.96s%s%.32s",
+                                                       href, target, prefix, id);
                                         if (nav->live && id[0]) {
                                             snprintf(nav->live_event, sizeof(nav->live_event), "%s", id);
                                             nav->live_follow_link = true;
