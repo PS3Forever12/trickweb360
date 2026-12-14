@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>M4: радиусы, градиенты, тени</title>
+<style>
+  body { background: #f2f2f2; font-family: serif; margin: 0; padding: 12px; }
+  h1 { font-size: 20px; margin: 4px 0 10px; }
+  .row { margin: 0 0 12px; }
+  .box { width: 150px; height: 60px; display: inline-block; vertical-align: top; margin-right: 10px; }
+  /* 1. радиусы */
+  .r0 { background: #2f6fd0; border-radius: 0; }
+  .r8 { background: #2f6fd0; border-radius: 8px; }
+  .r24 { background: #2f6fd0; border-radius: 24px; }
+  .rpill { background: #2f6fd0; border-radius: 30px; }
+  /* 2. градиенты */
+  .gv { background: linear-gradient(#e94b3c, #2f6fd0); }
+  .gh { background: linear-gradient(90deg, #e94b3c, #2f6fd0); }
+  .g3 { background: linear-gradient(180deg, #ffffff, #cccccc, #333333); }
+  /* 3. тени */
+  .s0 { background: #ffffff; }
+  .s1 { background: #ffffff; box-shadow: 0 2px 8px #000000; }
+  .s2 { background: #ffffff; box-shadow: 4px 4px 0 #000000; }
+  /* вместе */
+  .all { background: linear-gradient(180deg, #ffffff, #dfe6ef); border-radius: 12px; box-shadow: 0 3px 10px #2f3a4a; }
+  .capsule { width: 200px; height: 40px; background: linear-gradient(90deg, #284ba0, #187e74);
+             border-radius: 20px; box-shadow: 0 2px 6px #000000; color: #ffffff; padding: 10px 0 0 16px; }
+</style>
+</head>
+<body>
+<h1>M4: что движок уже отдаёт</h1>
+
+<div class="row">
+  <div class="box r0"></div>
+  <div class="box r8"></div>
+  <div class="box r24"></div>
+  <div class="box rpill"></div>
+</div>
+
+<div class="row">
+  <div class="box gv"></div>
+  <div class="box gh"></div>
+  <div class="box g3"></div>
+</div>
+
+<div class="row">
+  <div class="box s0"></div>
+  <div class="box s1"></div>
+  <div class="box s2"></div>
+</div>
+
+<div class="row">
+  <div class="box all"></div>
+  <div class="capsule">capsule: градиент + радиус + тень</div>
+</div>
+
+<p>Эталон: если радиусы и градиенты не видны — M4 не сделано.</p>
+</body>
+</html>
