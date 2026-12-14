@@ -1768,6 +1768,85 @@ static void log_video_frame(struct navigation *nav)
 #include "xsdk/texture.h"
 #include "texture_shaders.h"
 
+/* ---------- снимок кадра своими силами ---------- */
+
+/* XBDM-снимок отдаёт 640x480, хотя страница рисуется в 1280x720. Поэтому умеем
+ * сохранять канвас сами: файл game:/shot.bmp (24-bit BMP) рядом с .xex, а с ПК
+ * забираем его по XBDM. Включается наличием game:/shot.txt. */
+static bool shot_done;
+
+static bool shot_requested(void)
+{
+    FILE *flag = fopen("game:/shot.txt", "rb");
+    if (!flag) {
+        shot_done = true;
+        return false;
+    }
+    fclose(flag);
+    return true;
+}
+
+static void save_canvas_bmp(const struct browser_image *image)
+{
+    if (!image || !image->pixels || !image->width || !image->height)
+        return;
+    const unsigned width = image->width, height = image->height;
+    const unsigned row_bytes = width * 3u;
+    const unsigned padding = (4u - (row_bytes & 3u)) & 3u;
+    const unsigned stride = row_bytes + padding;
+    const unsigned pixel_bytes = stride * height;
+    const unsigned file_bytes = 54u + pixel_bytes;
+    FILE *file = fopen("game:/shot.bmp", "wb");
+    if (!file)
+        return;
+    unsigned char header[54] = {0};
+    header[0] = 'B';
+    header[1] = 'M';
+    header[2] = (unsigned char)(file_bytes);
+    header[3] = (unsigned char)(file_bytes >> 8);
+    header[4] = (unsigned char)(file_bytes >> 16);
+    header[5] = (unsigned char)(file_bytes >> 24);
+    header[10] = 54;
+    header[14] = 40;
+    header[18] = (unsigned char)(width);
+    header[19] = (unsigned char)(width >> 8);
+    header[20] = (unsigned char)(width >> 16);
+    header[21] = (unsigned char)(width >> 24);
+    header[22] = (unsigned char)(height);
+    header[23] = (unsigned char)(height >> 8);
+    header[24] = (unsigned char)(height >> 16);
+    header[25] = (unsigned char)(height >> 24);
+    header[26] = 1;
+    header[28] = 24;
+    header[34] = (unsigned char)(pixel_bytes);
+    header[35] = (unsigned char)(pixel_bytes >> 8);
+    header[36] = (unsigned char)(pixel_bytes >> 16);
+    header[37] = (unsigned char)(pixel_bytes >> 24);
+    fwrite(header, 1, sizeof(header), file);
+    unsigned char *row = (unsigned char *)malloc(stride);
+    if (!row) {
+        fclose(file);
+        return;
+    }
+    for (unsigned y = height; y-- > 0;) {
+        const uint32_t *src = image->pixels + (size_t)y * width;
+        for (unsigned x = 0; x < width; ++x) {
+            const uint32_t pixel = src[x];
+            row[x * 3 + 0] = (unsigned char)(pixel & 0xFF);          /* B */
+            row[x * 3 + 1] = (unsigned char)((pixel >> 8) & 0xFF);   /* G */
+            row[x * 3 + 2] = (unsigned char)((pixel >> 16) & 0xFF);  /* R */
+        }
+        for (unsigned pad = 0; pad < padding; ++pad)
+            row[row_bytes + pad] = 0;
+        fwrite(row, 1, stride, file);
+    }
+    free(row);
+    fclose(file);
+    shot_done = true;
+    remove("game:/shot.txt");
+    xsdk_log_write("shot: saved game:/shot.bmp %ux%u bytes=%u", width, height, file_bytes);
+}
+
 /* Fetch Y/U/V into r1/r2/r3, then three MADs accumulate RGB and export alpha=1.
    Constants c0/c1/c2 are the matrix columns and c3 supplies the range bias. */
 static const uint32_t video_pixel_shader[] = {
@@ -3118,6 +3197,8 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                 log_video_frame(nav);
             }
 #endif
+            if (page_first && !shot_done && shot_requested())
+                save_canvas_bmp(&nav->image);
             (void)page_first;
         }
 #else
@@ -3351,6 +3432,7 @@ static void copy_log_to_trickweb(void)
     }
     fclose(in);
 }
+
 
 int main(void)
 {

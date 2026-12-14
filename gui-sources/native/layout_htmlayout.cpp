@@ -567,6 +567,110 @@ float parse_px(const char *value, float fallback = 0.0f){
     return static_cast<float>(n);   /* только число, единицы не разобраны */
 }
 
+/* ---------- background-image: url(...) ---------- */
+
+/* Первый url(...) из CSS-значения. Возвращает false, если картинки нет. */
+bool css_first_url(const char *value, std::string *out)
+{
+    if (!value)
+        return false;
+    const char *at = std::strstr(value, "url(");
+    if (!at)
+        return false;
+    at += 4;
+    while (*at == ' ' || *at == '\t')
+        ++at;
+    char quote = 0;
+    if (*at == '"' || *at == '\'')
+        quote = *at++;
+    const char *end = quote ? std::strchr(at, quote) : std::strchr(at, ')');
+    if (!end || end <= at)
+        return false;
+    out->assign(at, static_cast<size_t>(end - at));
+    return !out->empty();
+}
+
+/* Одно значение background-size: px, % или auto. */
+float bg_length(const char *token, float basis, float natural)
+{
+    if (!token || !*token || !std::strcmp(token, "auto"))
+        return natural;
+    char *end = nullptr;
+    const double n = std::strtod(token, &end);
+    if (end == token)
+        return natural;
+    if (*end == '%')
+        return static_cast<float>(n * basis / 100.0);
+    return static_cast<float>(n);
+}
+
+void parse_bg_size(const char *raw, float box_w, float box_h, float img_w, float img_h,
+                   float *out_w, float *out_h)
+{
+    *out_w = img_w;
+    *out_h = img_h;
+    if (!raw || !*raw || !std::strcmp(raw, "auto"))
+        return;
+    if (!std::strcmp(raw, "cover") || !std::strcmp(raw, "contain")) {
+        if (img_w <= 0.0f || img_h <= 0.0f || box_w <= 0.0f || box_h <= 0.0f)
+            return;
+        const float sx = box_w / img_w, sy = box_h / img_h;
+        const float s = !std::strcmp(raw, "cover") ? std::max(sx, sy) : std::min(sx, sy);
+        *out_w = img_w * s;
+        *out_h = img_h * s;
+        return;
+    }
+    char first[64] = {0}, second[64] = {0};
+    const int got = std::sscanf(raw, "%63s %63s", first, second);
+    if (got < 1)
+        return;
+    *out_w = bg_length(first, box_w, img_w);
+    if (got >= 2)
+        *out_h = bg_length(second, box_h, img_h);
+    else if (img_w > 0.0f)
+        *out_h = img_h * (*out_w / img_w);   /* одно значение — пропорционально */
+    else
+        *out_h = img_h;
+}
+
+/* Смещение тайла по одной оси: ключевые слова, %, px. */
+float bg_position(const char *raw, bool horizontal, float box, float tile)
+{
+    if (!raw || !*raw)
+        return 0.0f;                          /* по умолчанию 0% 0% */
+    char a[64] = {0}, b[64] = {0};
+    const int got = std::sscanf(raw, "%63s %63s", a, b);
+    if (got < 1)
+        return 0.0f;
+    const char *tok = horizontal ? a : (got >= 2 ? b : "center");
+    if (!std::strcmp(tok, "left") || !std::strcmp(tok, "top"))
+        return 0.0f;
+    if (!std::strcmp(tok, "center"))
+        return (box - tile) * 0.5f;
+    if (!std::strcmp(tok, "right") || !std::strcmp(tok, "bottom"))
+        return box - tile;
+    char *end = nullptr;
+    const double n = std::strtod(tok, &end);
+    if (end == tok)
+        return 0.0f;
+    if (*end == '%')
+        return static_cast<float>((box - tile) * n / 100.0);
+    return static_cast<float>(n);
+}
+
+void parse_bg_repeat(const char *raw, bool *rx, bool *ry)
+{
+    *rx = true;
+    *ry = true;
+    if (!raw || !*raw)
+        return;
+    if (!std::strcmp(raw, "no-repeat")) { *rx = false; *ry = false; return; }
+    if (!std::strcmp(raw, "repeat-x")) { *ry = false; return; }
+    if (!std::strcmp(raw, "repeat-y")) { *rx = false; return; }
+    /* repeat, space, round — тайлим как repeat */
+}
+
+
 /* Единицы длины из computed style: htmlayout отдаёт font-size/padding в rem и em,
  * поэтому резолвим сами, по контексту (унаследованный кегль, root 16px, размеры бокса). */
 struct length_ctx {
@@ -650,6 +754,7 @@ constexpr unsigned item_rect = 0;      /* сплошной прямоуголь�
 constexpr unsigned item_text = 1;      /* глифы */
 constexpr unsigned item_image = 2;     /* картинка */
 constexpr unsigned item_shadow = 3;    /* тень под элементом (box-shadow) */
+constexpr unsigned item_bg = 4;        /* фон-картинка (background-image: url) */
 
 struct paint_item {
     unsigned kind;
@@ -661,6 +766,7 @@ struct paint_item {
     int layer;                         /* z-слой: <0 позади потока, 0 поток, >0 позиционированные */
     int sequence;                      /* стабильный порядок внутри слоя */
     int picture;                       /* item_image: индекс в pictures */
+    int bg = -1;                       /* item_bg: индекс в backgrounds */
     std::string text;                  /* item_text */
     float size;
     int face;
@@ -674,6 +780,15 @@ struct picture {
     browser_image image{};
     unsigned requests = 0;
     bool failed = false;
+};
+
+/* Фон-картинка: тайл, его размер и смещение. Всё в CSS-пикселях, масштаб
+ * страницы применяется в apply_fit_scale вместе с остальными элементами. */
+struct bg_desc {
+    int picture = -1;
+    float w = 0.0f, h = 0.0f;      /* размер тайла; 0 — натуральный */
+    float off_x = 0.0f, off_y = 0.0f;
+    bool repeat_x = true, repeat_y = true;
 };
 
 } // namespace
@@ -743,6 +858,8 @@ struct engine {
     std::vector<std::string> css_texts;
 
     std::vector<picture> pictures;
+    std::vector<bg_desc> backgrounds;
+    unsigned images_bg = 0;        /* сколько фонов-картинок попало в список */
     std::vector<paint_item> items;
     std::vector<gradient_desc> gradients;
     std::vector<shadow_desc> shadows;
@@ -1633,6 +1750,12 @@ struct engine {
             if (!item.fixed && bottom > content_height)
                 content_height = static_cast<int>(std::min(1e7f, bottom));
         }
+        for (bg_desc &bg : backgrounds) {
+            bg.w *= scale;
+            bg.h *= scale;
+            bg.off_x *= scale;
+            bg.off_y *= scale;
+        }
         log("layout: fit scale=%.3f (user=%.3f, items=%zu)", scale, zoom, items.size());
     }
 
@@ -1755,6 +1878,24 @@ struct engine {
         item.kind = item_image;
         item.x = z(x); item.y = z(y); item.w = z(w); item.h = z(h);
         item.picture = index;
+        item.layer = layer;
+        item.sequence = sequence++;
+        item.fixed = fixed;
+        if (clip) { item.cx = z(clip[0]); item.cy = z(clip[1]); item.cw = z(clip[2]); item.ch = z(clip[3]); }
+        else { item.cx = -1e6f; item.cy = -1e6f; item.cw = 2e6f; item.ch = 2e6f; }
+        if (!fixed)
+            note_depth(item.y + item.h);
+        items.push_back(std::move(item));
+    }
+
+    void push_bg_rect(float x, float y, float w, float h, int index, const float *clip, int layer, bool fixed)
+    {
+        if (w <= 0.0f || h <= 0.0f || index < 0)
+            return;
+        paint_item item{};
+        item.kind = item_bg;
+        item.x = z(x); item.y = z(y); item.w = z(w); item.h = z(h);
+        item.bg = index;
         item.layer = layer;
         item.sequence = sequence++;
         item.fixed = fixed;
@@ -1955,6 +2096,31 @@ struct engine {
             gradient_desc grad;
             const char *bgimage = style(n, "background-image");
             const bool gradient_only = bgimage && *bgimage && parse_linear_gradient(bgimage, &grad);
+            /* Фон-картинка: url(...) из background-image. Градиент и картинка
+             * взаимоисключающие на практике; картинка рисуется поверх цвета. */
+            int bg_index = -1;
+            if (bgimage && *bgimage && !gradient_only) {
+                std::string bg_src;
+                if (css_first_url(bgimage, &bg_src)) {
+                    const int pic = load_picture(bg_src, base);
+                    if (pic >= 0 && static_cast<size_t>(pic) < pictures.size() &&
+                        pictures[pic].image.pixels) {
+                        const browser_image &im = pictures[pic].image;
+                        bg_desc d;
+                        d.picture = pic;
+                        parse_bg_size(style(n, "background-size"), bw, bh,
+                                      static_cast<float>(im.width), static_cast<float>(im.height),
+                                      &d.w, &d.h);
+                        const char *pos = style(n, "background-position");
+                        d.off_x = bg_position(pos, true, bw, d.w);
+                        d.off_y = bg_position(pos, false, bh, d.h);
+                        parse_bg_repeat(style(n, "background-repeat"), &d.repeat_x, &d.repeat_y);
+                        bg_index = static_cast<int>(backgrounds.size());
+                        backgrounds.push_back(d);
+                        ++images_bg;
+                    }
+                }
+            }
             const bool bordered = border.top > 0.0f || border.right > 0.0f ||
                                   border.bottom > 0.0f || border.left > 0.0f;
             const bool painted = background != 0u || gradient_only || bordered;
@@ -1968,6 +2134,8 @@ struct engine {
                 push_gradient_rect(bx, by, bw, bh, grad, clip, next_layer, fixed_subtree, radius);
             else if (background)
                 push_rect(n, bx, by, bw, bh, background, clip, next_layer, fixed_subtree, radius);
+            if (bg_index >= 0)
+                push_bg_rect(bx, by, bw, bh, bg_index, clip, next_layer, fixed_subtree);
 
             /* границы: четыре стороны отдельно, стили inset/outset/ridge пока как solid */
             static const char *sides[4] = {"top", "right", "bottom", "left"};
@@ -2495,6 +2663,65 @@ struct engine {
         }
     }
 
+    /* Фон-картинка: тайлим внутри бокса элемента и окна отсечения.
+     * Пиксели берём ближайшим соседом — фоны почти всегда 1:1. */
+    void draw_bg(const paint_item &item, int ix0, int iy0, int ix1, int iy1, int off)
+    {
+        if (item.bg < 0 || static_cast<size_t>(item.bg) >= backgrounds.size())
+            return;
+        const bg_desc &d = backgrounds[static_cast<size_t>(item.bg)];
+        if (d.picture < 0 || static_cast<size_t>(d.picture) >= pictures.size())
+            return;
+        const browser_image &src = pictures[static_cast<size_t>(d.picture)].image;
+        if (!src.pixels || !src.width || !src.height)
+            return;
+        const int bx = static_cast<int>(item.x), by = static_cast<int>(item.y) - off;
+        const int bw = static_cast<int>(item.w + 0.5f), bh = static_cast<int>(item.h + 0.5f);
+        if (bw <= 0 || bh <= 0)
+            return;
+        int tw = static_cast<int>(d.w + 0.5f), th = static_cast<int>(d.h + 0.5f);
+        if (tw <= 0) tw = static_cast<int>(src.width);
+        if (th <= 0) th = static_cast<int>(src.height);
+        if (tw <= 0 || th <= 0)
+            return;
+        const int x0 = std::max(ix0, bx), y0 = std::max(iy0, by);
+        const int x1 = std::min(ix1, bx + bw), y1 = std::min(iy1, by + bh);
+        if (x1 <= x0 || y1 <= y0)
+            return;
+        const int start_x = bx + static_cast<int>(d.off_x);
+        const int start_y = by + static_cast<int>(d.off_y);
+        for (int row = y0; row < y1; ++row) {
+            int ry = row - start_y;
+            if (!d.repeat_y) {
+                if (ry < 0 || ry >= th)
+                    continue;
+            } else {
+                ry %= th;
+                if (ry < 0) ry += th;
+            }
+            unsigned sy = static_cast<unsigned>((static_cast<long long>(ry) * src.height) / th);
+            if (sy >= src.height) sy = src.height - 1;
+            const uint32_t *srow = src.pixels + static_cast<size_t>(sy) * src.width;
+            uint32_t *dst = canvas + static_cast<size_t>(row) * canvas_width;
+            for (int col = x0; col < x1; ++col) {
+                int rx = col - start_x;
+                if (!d.repeat_x) {
+                    if (rx < 0 || rx >= tw)
+                        continue;
+                } else {
+                    rx %= tw;
+                    if (rx < 0) rx += tw;
+                }
+                unsigned sx = static_cast<unsigned>((static_cast<long long>(rx) * src.width) / tw);
+                if (sx >= src.width) sx = src.width - 1;
+                const uint32_t pixel = srow[sx];
+                const unsigned alpha = pixel >> 24;
+                if (alpha >= 255) dst[col] = pixel;
+                else if (alpha) dst[col] = blend(dst[col], pixel, alpha);
+            }
+        }
+    }
+
     void paint_range(size_t begin, size_t end)
     {
         for (size_t i = begin; i < end; ++i) {
@@ -2534,6 +2761,7 @@ struct engine {
                 }
                 case item_text: draw_text(item, ix0, iy0, ix1, iy1, off); break;
                 case item_shadow: draw_shadow(item, ix0, iy0, ix1, iy1, off); break;
+            case item_bg: draw_bg(item, ix0, iy0, ix1, iy1, off); break;
                 case item_image: draw_image(item, ix0, iy0, ix1, iy1, off); break;
                 default: break;
             }
@@ -2886,9 +3114,9 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         log("layout: paint ms=%u drawn=%u culled=%u", ms_since(paint_started), e->items_drawn, e->items_culled);
         log("layout: done ms=%u canvas=%dx%d decoded=%u css=%u", ms_since(stage_started), e->canvas_width,
             e->canvas_height, e->images_decoded, e->stylesheets);
-        log("layout: images requested=%u decoded=%u fetch_failed=%u decode_failed=%u skipped=%u drawn=%u culled=%u",
+        log("layout: images requested=%u decoded=%u fetch_failed=%u decode_failed=%u skipped=%u drawn=%u culled=%u bg=%u",
             e->images_requested, e->images_decoded, e->images_failed, 0u, e->images_skipped, e->items_drawn,
-            e->items_culled);
+            e->items_culled, e->images_bg);
         if (debug_options().dump) {
             /* отладка на хосте: первые элементы по Y — видно, где начинается текст */
             std::vector<const paint_item *> top;
