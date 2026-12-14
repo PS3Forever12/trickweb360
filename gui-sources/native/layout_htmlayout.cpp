@@ -2716,6 +2716,21 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         const clock::time_point styles_started = clock::now();
         hl_document_resolve_styles_at(e->doc, vp_w, vp_h);
         const unsigned styles_ms = ms_since(styles_started);
+        {
+            double rebuild_ms = 0.0, resolve_ms = 0.0, text_copy_ms = 0.0;
+            unsigned nodes = 0, text_nodes = 0;
+            if (hl_document_style_timing(e->doc, &rebuild_ms, &resolve_ms, &text_copy_ms,
+                                         &nodes, &text_nodes))
+                log("layout: styles rebuild=%.0f resolve=%.0f text_copy=%.0f nodes=%u text=%u",
+                    rebuild_ms, resolve_ms, text_copy_ms, nodes, text_nodes);
+            double match_ms = 0.0, build_ms = 0.0, rules_total = 0.0;
+            unsigned long long candidates = 0, elements = 0, multi_chain = 0;
+            hl_cascade_timing(&match_ms, &build_ms);
+            hl_cascade_counts(&rules_total, &candidates, &elements, &multi_chain);
+            log("layout: styles match=%.0f build=%.0f rules=%.0f cand=%llu el=%llu multi=%llu "
+                "cand_per_el=%.0f", match_ms, build_ms, rules_total, candidates, elements,
+                multi_chain, elements ? static_cast<double>(candidates) / static_cast<double>(elements) : 0.0);
+        }
         const clock::time_point boxes_started = clock::now();
         hl_document_layout(e->doc, vp_w, vp_h, &metrics);
         const unsigned boxes_ms = ms_since(boxes_started);

@@ -1,0 +1,533 @@
+diff --git a/include/htmlayout/htmlayout_c.h b/include/htmlayout/htmlayout_c.h
+index b18a569..038faa6 100644
+--- a/include/htmlayout/htmlayout_c.h
++++ b/include/htmlayout/htmlayout_c.h
+@@ -141,12 +141,37 @@ HTMLAYOUT_API void hl_document_add_ua_stylesheet(hl_document* doc);
+ HTMLAYOUT_API void hl_document_add_stylesheet(hl_document* doc, const char* css_text);
+ HTMLAYOUT_API void hl_document_clear_stylesheets(hl_document* doc);
+ HTMLAYOUT_API void hl_document_resolve_styles(hl_document* doc);
++/* Разрешить стили под заданный вьюпорт: замер каскада отдельно от раскладки. */
++HTMLAYOUT_API void hl_document_resolve_styles_at(hl_document* doc, float viewport_w,
++                                                 float viewport_h);
+ 
+ HTMLAYOUT_API void hl_document_layout(hl_document* doc, float viewport_w, float viewport_h,
+                                       const hl_text_metrics* metrics);
+ HTMLAYOUT_API void hl_document_layout_incremental(hl_document* doc, float viewport_w, float viewport_h,
+                                                   const hl_text_metrics* metrics);
+ HTMLAYOUT_API void hl_document_apply_overflow_clipping(hl_document* doc);
++/* Разложение последнего прохода раскладки: сколько ушло на поток, на absolute
++ * и на кеш hit-bounds, плюс счётчики посещений и чтений стиля. */
++typedef struct {
++    unsigned laid_out, reused, visits, revisits;
++    double tree_ms, absolute_ms, hit_bounds_ms;
++    unsigned long long style_lookups, style_misses;
++    unsigned long long text_measures, text_shaped, length_resolves;
++    unsigned fail_dirty, fail_width, fail_height, fail_override;
++    unsigned long long length_calls, length_hits, length_us;
++} hl_layout_stats;
++
++/* Разложение каскада: пересборка листов, обход узлов, копирование стиля в текст. */
++HTMLAYOUT_API bool hl_document_style_timing(const hl_document* doc, double* rebuild_ms,
++                                            double* resolve_ms, double* text_copy_ms,
++                                            unsigned* nodes, unsigned* text_nodes);
++
++/* Время сопоставления правил и сборки ComputedStyle за последний каскад. */
++HTMLAYOUT_API void hl_cascade_timing(double* match_ms, double* build_ms);
++HTMLAYOUT_API void hl_cascade_counts(double* rules_total, unsigned long long* candidates,
++                                     unsigned long long* elements, unsigned long long* multi_chain);
++
++HTMLAYOUT_API bool hl_layout_stats_last(hl_layout_stats* out);
+ 
+ HTMLAYOUT_API void hl_node_mark_dirty(hl_node* node);
+ HTMLAYOUT_API void hl_node_mark_subtree_dirty(hl_node* node);
+@@ -156,7 +181,15 @@ HTMLAYOUT_API bool hl_node_get_box(const hl_node* node, hl_box* out);
+ HTMLAYOUT_API size_t hl_node_text_run_count(const hl_node* node);
+ HTMLAYOUT_API bool hl_node_get_text_run(const hl_node* node, size_t index, hl_text_run* out);
+ HTMLAYOUT_API const char* hl_node_get_style(const hl_node* node, const char* prop_name);
++/* Быстрый вариант для горячего пути: без try/catch и без разбора custom-свойств.
++ * На Xenon накладные расходы обработчика исключений на каждый вызов съедали
++ * больше, чем сам поиск в стиле (collect: ~190 тыс. вызовов на статью). */
++HTMLAYOUT_API const char* hl_node_style_fast(const hl_node* node, const char* prop_name);
+ HTMLAYOUT_API hl_node* hl_document_hit_test(hl_document* doc, float x, float y);
++
++/* Point and scroll are in CSS pixels. Point is relative to the viewport. */
++HTMLAYOUT_API hl_node* hl_document_hit_test_viewport(hl_document* doc, float x, float y,
++                                                     float scroll_x, float scroll_y);
+ HTMLAYOUT_API bool hl_parse_color(const char* css_color, hl_color* out);
+ 
+ #ifdef __cplusplus
+diff --git a/src/c_api/htmlayout_c.cpp b/src/c_api/htmlayout_c.cpp
+index 1ec4c8c..5c48009 100644
+--- a/src/c_api/htmlayout_c.cpp
++++ b/src/c_api/htmlayout_c.cpp
+@@ -1,10 +1,12 @@
+ #include "htmlayout/htmlayout_c.h"
++#include <chrono>
+ 
+ #include "css/cascade.h"
+ #include "css/color.h"
+ #include "css/parser.h"
+ #include "css/selector.h"
+ #include "css/ua_stylesheet.h"
++#include "css/length.h"
+ #include "layout/box.h"
+ 
+ #include <algorithm>
+@@ -16,6 +18,15 @@
+ #include <string_view>
+ #include <vector>
+ 
++namespace htmlayout { namespace css {
++extern double g_cascadeMatchMs;
++extern double g_cascadeBuildMs;
++extern unsigned long long g_cascadeCandidates;
++extern unsigned long long g_cascadeElements;
++extern unsigned long long g_cascadeMultiChain;
++extern unsigned long long g_cascadeRules;
++} }
++
+ namespace {
+ 
+ using htmlayout::css::Cascade;
+@@ -148,36 +159,47 @@ struct hl_node final : public ElementAdapter, public LayoutAdapter {
+         return false;
+     }
+     int childIndex() const override {
+-        if (!parentNode) return 0;
++        if (cachedChildIndex >= 0) return cachedChildIndex;
+         int idx = 0;
+-        for (const hl_node* c : parentNode->allChildren) {
+-            if (!c || c->isText) continue;
+-            if (c == this) return idx;
+-            ++idx;
++        if (parentNode) {
++            for (const hl_node* c : parentNode->allChildren) {
++                if (!c || c->isText) continue;
++                if (c == this) break;
++                ++idx;
++            }
+         }
+-        return 0;
++        cachedChildIndex = idx;
++        return idx;
+     }
+     int childIndexOfType() const override {
+-        if (!parentNode) return 0;
++        if (cachedTypeIndex >= 0) return cachedTypeIndex;
+         int idx = 0;
+-        for (const hl_node* c : parentNode->allChildren) {
+-            if (!c || c->isText) continue;
+-            if (c == this) return idx;
+-            if (c->tag == tag) ++idx;
++        if (parentNode) {
++            for (const hl_node* c : parentNode->allChildren) {
++                if (!c || c->isText) continue;
++                if (c == this) break;
++                if (c->tag == tag) ++idx;
++            }
+         }
+-        return 0;
++        cachedTypeIndex = idx;
++        return idx;
+     }
+     int siblingCount() const override {
+-        if (!parentNode) return 1;
+-        return static_cast<int>(parentNode->elementChildren.size());
++        if (cachedSiblingCount < 0)
++            cachedSiblingCount = parentNode ? static_cast<int>(parentNode->elementChildren.size()) : 1;
++        return cachedSiblingCount;
+     }
+     int siblingCountOfType() const override {
+-        if (!parentNode) return 1;
+-        int count = 0;
+-        for (const hl_node* c : parentNode->allChildren) {
+-            if (c && !c->isText && c->tag == tag) ++count;
++        if (cachedTypeSiblingCount < 0) {
++            int count = 0;
++            if (parentNode) {
++                for (const hl_node* c : parentNode->allChildren) {
++                    if (c && !c->isText && c->tag == tag) ++count;
++                }
++            }
++            cachedTypeSiblingCount = count ? count : 1;
+         }
+-        return count;
++        return cachedTypeSiblingCount;
+     }
+     bool forEachAttribute(AttributeVisitor fn, void* ctx) const override {
+         if (!fn) return true;
+@@ -211,7 +233,16 @@ struct hl_node final : public ElementAdapter, public LayoutAdapter {
+         return true;
+     }
+ 
++    /* Индексы среди соседей нужны селекторам (:first-child, nth-child, +, ~)
++     * на каждом кандидате правила. Раньше каждый вызов перебирал всех соседей —
++     * на списках это O(n²) за проход. Считаем один раз на проход. */
++    mutable int cachedChildIndex = -1;
++    mutable int cachedTypeIndex = -1;
++    mutable int cachedSiblingCount = -1;
++    mutable int cachedTypeSiblingCount = -1;
++
+     void rebuildChildCaches() {
++        cachedChildIndex = cachedTypeIndex = cachedSiblingCount = cachedTypeSiblingCount = -1;
+         elementChildren.clear();
+         layoutChildren.clear();
+         elementChildren.reserve(allChildren.size());
+@@ -235,6 +266,12 @@ struct hl_document {
+     bool stylesDirty = true;
+     float lastMediaW = 0.0f;
+     float lastMediaH = 0.0f;
++    /* Диагностика каскада: сколько стоит пересборка и сколько — обход узлов. */
++    double lastRebuildMs = 0.0;
++    double lastResolveMs = 0.0;
++    double lastTextCopyMs = 0.0;
++    unsigned lastResolvedNodes = 0;
++    unsigned lastResolvedText = 0;
+ 
+     void rebuildCascade(float vw, float vh) {
+         cascade.clear();
+@@ -255,6 +292,7 @@ struct hl_document {
+ 
+     void resolveSubtree(hl_node* node, const ComputedStyle* parentStyle, bool markChanged) {
+         if (!node) return;
++        ++lastResolvedNodes;
+         if (!node->isText) {
+             ComputedStyle next = cascade.resolve(*static_cast<const ElementRef*>(node),
+                                                  node->inlineStyle, parentStyle);
+@@ -266,20 +304,37 @@ struct hl_document {
+                 resolveSubtree(child, &node->style, markChanged);
+             }
+         } else if (parentStyle) {
++            ++lastResolvedText;
++            const auto copy_started = std::chrono::steady_clock::now();
+             if (markChanged && *parentStyle != node->style) {
+                 markDirty(static_cast<LayoutNode*>(node));
+             }
+             node->style = *parentStyle;
++            lastTextCopyMs += std::chrono::duration<double, std::milli>(
++                std::chrono::steady_clock::now() - copy_started).count();
+         }
+     }
+ 
+     void resolveAll(float vw, float vh, bool markChanged) {
+         if (cascadeDirty || vw != lastMediaW || vh != lastMediaH) {
++            const auto rebuild_started = std::chrono::steady_clock::now();
+             rebuildCascade(vw, vh);
++            lastRebuildMs = std::chrono::duration<double, std::milli>(
++                std::chrono::steady_clock::now() - rebuild_started).count();
+             stylesDirty = true;
+         }
+         if (root && stylesDirty) {
++            lastResolvedNodes = lastResolvedText = 0;
++            lastTextCopyMs = 0.0;
++            htmlayout::css::g_cascadeMatchMs = 0.0;
++            htmlayout::css::g_cascadeBuildMs = 0.0;
++            htmlayout::css::g_cascadeCandidates = 0;
++            htmlayout::css::g_cascadeElements = 0;
++            htmlayout::css::g_cascadeMultiChain = 0;
++            const auto resolve_started = std::chrono::steady_clock::now();
+             resolveSubtree(root, nullptr, markChanged);
++            lastResolveMs = std::chrono::duration<double, std::milli>(
++                std::chrono::steady_clock::now() - resolve_started).count();
+             stylesDirty = false;
+         }
+     }
+@@ -569,6 +624,14 @@ HTMLAYOUT_API void hl_document_resolve_styles(hl_document* doc) {
+     }
+ }
+ 
++HTMLAYOUT_API void hl_document_resolve_styles_at(hl_document* doc, float viewport_w, float viewport_h) {
++    if (!doc) return;
++    try {
++        doc->resolveAll(viewport_w, viewport_h, false);
++    } catch (...) {
++    }
++}
++
+ HTMLAYOUT_API void hl_document_layout(hl_document* doc, float viewport_w, float viewport_h,
+                                       const hl_text_metrics* metrics) {
+     if (!doc || !doc->root) return;
+@@ -592,6 +655,54 @@ HTMLAYOUT_API void hl_document_layout_incremental(hl_document* doc, float viewpo
+     }
+ }
+ 
++HTMLAYOUT_API void hl_cascade_counts(double* rules_total, unsigned long long* candidates,
++                                      unsigned long long* elements, unsigned long long* multi_chain) {
++    if (rules_total) *rules_total = static_cast<double>(htmlayout::css::g_cascadeRules);
++    if (candidates) *candidates = htmlayout::css::g_cascadeCandidates;
++    if (elements) *elements = htmlayout::css::g_cascadeElements;
++    if (multi_chain) *multi_chain = htmlayout::css::g_cascadeMultiChain;
++}
++
++HTMLAYOUT_API void hl_cascade_timing(double* match_ms, double* build_ms) {
++    if (match_ms) *match_ms = htmlayout::css::g_cascadeMatchMs;
++    if (build_ms) *build_ms = htmlayout::css::g_cascadeBuildMs;
++}
++
++HTMLAYOUT_API bool hl_document_style_timing(const hl_document* doc, double* rebuild_ms,
++                                            double* resolve_ms, double* text_copy_ms,
++                                            unsigned* nodes, unsigned* text_nodes) {
++    if (!doc) return false;
++    if (rebuild_ms) *rebuild_ms = doc->lastRebuildMs;
++    if (resolve_ms) *resolve_ms = doc->lastResolveMs;
++    if (text_copy_ms) *text_copy_ms = doc->lastTextCopyMs;
++    if (nodes) *nodes = doc->lastResolvedNodes;
++    if (text_nodes) *text_nodes = doc->lastResolvedText;
++    return true;
++}
++
++HTMLAYOUT_API bool hl_layout_stats_last(hl_layout_stats* out) {
++    if (!out) return false;
++    const htmlayout::layout::LayoutStats& s = htmlayout::layout::lastLayoutStats();
++    out->laid_out = s.laidOut;
++    out->reused = s.reused;
++    out->visits = s.visits;
++    out->revisits = s.revisitsSkipped;
++    out->tree_ms = s.treeMs;
++    out->absolute_ms = s.absoluteMs;
++    out->hit_bounds_ms = s.hitBoundsMs;
++    out->style_lookups = s.styleLookups;
++    out->style_misses = s.styleMisses;
++    out->text_measures = s.textMeasures;
++    out->text_shaped = s.textShaped;
++    out->length_resolves = s.lengthResolves;
++    out->fail_dirty = s.reuseFailDirty;
++    out->fail_width = s.reuseFailAvailW;
++    out->fail_height = s.reuseFailAvailH;
++    out->fail_override = s.reuseFailOverride;
++    htmlayout::css::lengthMemoStats(&out->length_calls, &out->length_hits, &out->length_us);
++    return true;
++}
++
+ HTMLAYOUT_API void hl_document_apply_overflow_clipping(hl_document* doc) {
+     if (!doc || !doc->root) return;
+     try {
+@@ -659,6 +770,15 @@ HTMLAYOUT_API const char* hl_node_get_style(const hl_node* node, const char* pro
+     }
+ }
+ 
++HTMLAYOUT_API const char* hl_node_style_fast(const hl_node* node, const char* prop_name) {
++    // Только стандартные свойства и только чтение: вызывающий код уже знает,
++    // что имя валидно, поэтому ни исключений, ни проверки custom-свойств.
++    if (!node || !prop_name) return nullptr;
++    const std::string_view prop(prop_name);
++    auto it = node->style.find(prop);
++    return it != node->style.end() ? it->second.c_str() : nullptr;
++}
++
+ HTMLAYOUT_API hl_node* hl_document_hit_test(hl_document* doc, float x, float y) {
+     if (!doc || !doc->root) return nullptr;
+     try {
+@@ -669,6 +789,18 @@ HTMLAYOUT_API hl_node* hl_document_hit_test(hl_document* doc, float x, float y)
+     }
+ }
+ 
++HTMLAYOUT_API hl_node* hl_document_hit_test_viewport(hl_document* doc, float x, float y,
++                                                     float scroll_x, float scroll_y) {
++    if (!doc || !doc->root) return nullptr;
++    try {
++        LayoutNode* hit = hitTest(static_cast<LayoutNode*>(doc->root),
++                                  x + scroll_x, y + scroll_y, scroll_x, scroll_y);
++        return static_cast<hl_node*>(hit);
++    } catch (...) {
++        return nullptr;
++    }
++}
++
+ HTMLAYOUT_API bool hl_parse_color(const char* css_color, hl_color* out) {
+     if (!css_color || !out) return false;
+     try {
+diff --git a/src/css/cascade.cpp b/src/css/cascade.cpp
+index 58cf4f4..e37e2d9 100644
+--- a/src/css/cascade.cpp
++++ b/src/css/cascade.cpp
+@@ -1,4 +1,5 @@
+ #include "css/cascade.h"
++#include <chrono>
+ #include "css/container_query.h"
+ #include "css/properties.h"
+ #include <algorithm>
+@@ -523,13 +524,27 @@ bool Cascade::parentPropertyIsRead(std::string_view name) {
+     return name == "display" || name == "-hl-font-size-keyword" || isInherited(name);
+ }
+ 
++double g_cascadeMatchMs = 0.0;
++double g_cascadeBuildMs = 0.0;
++unsigned long long g_cascadeCandidates = 0;
++unsigned long long g_cascadeElements = 0;
++unsigned long long g_cascadeMultiChain = 0;
++unsigned long long g_cascadeRules = 0;
++
+ ComputedStyle Cascade::resolve(const ElementRef& elem,
+                                 const std::string& inlineStyle,
+                                 const ComputedStyle* parentStyle,
+                                 bool startingStyle) const {
+     std::vector<uint32_t> rules;
++    const auto match_started = std::chrono::steady_clock::now();
+     matchRules(elem, parentStyle, startingStyle, rules);
+-    return resolveMatched(elem, rules, inlineStyle, parentStyle);
++    htmlayout::css::g_cascadeMatchMs += std::chrono::duration<double, std::milli>(
++        std::chrono::steady_clock::now() - match_started).count();
++    const auto build_started = std::chrono::steady_clock::now();
++    ComputedStyle result = resolveMatched(elem, rules, inlineStyle, parentStyle);
++    htmlayout::css::g_cascadeBuildMs += std::chrono::duration<double, std::milli>(
++        std::chrono::steady_clock::now() - build_started).count();
++    return result;
+ }
+ 
+ void Cascade::matchRules(const ElementRef& elem, const ComputedStyle* parentStyle,
+@@ -563,6 +578,9 @@ void Cascade::matchRules(const ElementRef& elem, const ComputedStyle* parentStyl
+         }
+     }
+     if (!tagRules_.empty()) addBucket(tagRules_, toLowerKey(elem.tagName()));
++    ++g_cascadeElements;
++    g_cascadeCandidates += candidates.size();
++    g_cascadeRules = rules_.size();
+     std::sort(candidates.begin(), candidates.end());
+     // A class listed twice (`class="a a"`) reaches its bucket twice.
+     candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+@@ -575,6 +593,7 @@ void Cascade::matchRules(const ElementRef& elem, const ComputedStyle* parentStyl
+             !containerQueriesHold(elem, rule.containerQueries, /*fromSelf=*/false, parentStyle)) {
+             continue;
+         }
++        if (rule.selector.chain.entries.size() > 1) ++g_cascadeMultiChain;
+         if (ruleMatchesElement(rule, elem)) out.push_back(static_cast<uint32_t>(ruleIdx));
+     }
+ }
+diff --git a/src/css/length.cpp b/src/css/length.cpp
+index 02ecda8..1379eee 100644
+--- a/src/css/length.cpp
++++ b/src/css/length.cpp
+@@ -4,6 +4,7 @@
+ #include <cctype>
+ #include <charconv>
+ #include <cstring>
++#include <chrono>
+ #include <vector>
+ 
+ namespace htmlayout::css {
+@@ -44,13 +45,84 @@ void setLengthFontMetrics(float chPx, float exPx) {
+     g_exPx = exPx;
+ }
+ 
++// ---- Учёт и кеш разрешённых длин на проход --------------------------------
++// resolveLength() вызывается ~684 000 раз на статью (79 на визит). Здесь меряем,
++// сколько это стоит на самом деле, и пробуем кеш по (строка, кегль, база):
++// строка — объект внутри style map узла, в пределах прохода не меняется.
++namespace {
++struct LengthMemoEntry {
++    const char* data;
++    uint32_t size;
++    float font;
++    float reference;
++    float value;
++    uint32_t generation;
++};
++constexpr uint32_t kLengthMemoSize = 16384;
++thread_local LengthMemoEntry g_lengthMemo[kLengthMemoSize];
++thread_local uint32_t g_lengthMemoGeneration = 1;
++thread_local uint64_t g_lengthCalls = 0;
++thread_local uint64_t g_lengthHits = 0;
++thread_local uint64_t g_lengthMicros = 0;
++} // namespace
++
++void resetLengthMemo() {
++    ++g_lengthMemoGeneration;
++    if (g_lengthMemoGeneration == 0) {
++        std::memset(g_lengthMemo, 0, sizeof g_lengthMemo);
++        g_lengthMemoGeneration = 1;
++    }
++    g_lengthCalls = g_lengthHits = g_lengthMicros = 0;
++}
++
++void lengthMemoStats(uint64_t* calls, uint64_t* hits, uint64_t* micros) {
++    if (calls) *calls = g_lengthCalls;
++    if (hits) *hits = g_lengthHits;
++    if (micros) *micros = g_lengthMicros;
++}
++
+ // Callers screen out the keywords before calling this, and from_chars rejects
+ // them anyway (falling through to the thin/medium/thick ladder, which returns 0
+ // for them) — so re-testing them here would just be a second round of
+ // strlen-per-literal on the hottest path in layout.
++static float resolveSingleLengthUncached(const std::string& value, float referenceSize,
++                                         float fontSize);
++
+ float resolveSingleLength(const std::string& value, float referenceSize, float fontSize) {
+     if (value.empty()) return 0.0f;
+ 
++    const auto started = std::chrono::steady_clock::now();
++    ++g_lengthCalls;
++    const uint32_t size = static_cast<uint32_t>(value.size());
++    const uint32_t slot_index = static_cast<uint32_t>(
++        (reinterpret_cast<uintptr_t>(value.data()) >> 3) ^ (size * 2654435761u) ^
++        (static_cast<uint32_t>(fontSize * 16.0f) << 8) ^ static_cast<uint32_t>(referenceSize)) &
++        (kLengthMemoSize - 1);
++    LengthMemoEntry& slot = g_lengthMemo[slot_index];
++    if (slot.generation == g_lengthMemoGeneration && slot.data == value.data() &&
++        slot.size == size && slot.font == fontSize && slot.reference == referenceSize) {
++        ++g_lengthHits;
++        g_lengthMicros += static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::microseconds>(
++                std::chrono::steady_clock::now() - started).count());
++        return slot.value;
++    }
++
++    const float resolved = resolveSingleLengthUncached(value, referenceSize, fontSize);
++    slot.generation = g_lengthMemoGeneration;
++    slot.data = value.data();
++    slot.size = size;
++    slot.font = fontSize;
++    slot.reference = referenceSize;
++    slot.value = resolved;
++    g_lengthMicros += static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::microseconds>(
++            std::chrono::steady_clock::now() - started).count());
++    return resolved;
++}
++
++static float resolveSingleLengthUncached(const std::string& value, float referenceSize, float fontSize) {
++
+     const char* begin = value.data();
+     const char* end = begin + value.size();
+     float num = 0.0f;
+diff --git a/src/css/length.h b/src/css/length.h
+index 5174404..b2fd2f3 100644
+--- a/src/css/length.h
++++ b/src/css/length.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstdint>
+ // CSS lengths to px: a number with its unit, and the math functions
+ // (calc(), min(), max(), clamp(), nestable) over them. Layout resolves its
+ // lengths here, and so does the transform parser, so `translate(calc(...))`
+@@ -23,6 +24,8 @@ void setLengthFontMetrics(float chPx, float exPx);
+ // One length token (`12px`, `50%`, `2rem`, `thin`): % resolves against
+ // referenceSize, em against fontSize. Unknown units are taken as px.
+ float resolveSingleLength(const std::string& value, float referenceSize, float fontSize);
++void resetLengthMemo();
++void lengthMemoStats(uint64_t* calls, uint64_t* hits, uint64_t* micros);
+ 
+ // True when `value` is calc()/min()/max()/clamp() as a whole.
+ bool isLengthMathFunction(std::string_view value);
+diff --git a/src/layout/box.cpp b/src/layout/box.cpp
+index 1b03568..8a27759 100644
+--- a/src/layout/box.cpp
++++ b/src/layout/box.cpp
+@@ -13,6 +13,8 @@
+ #include <unordered_map>
+ #include <utility>
+ 
++namespace htmlayout { namespace css { void resetLengthMemo(); } }
++
+ namespace htmlayout::layout {
+ 
+ using layout::styleVal;
+@@ -93,6 +95,7 @@ void markSubtreeDirty(LayoutNode* node) {
+ void layoutTree(LayoutNode* root, const Viewport& viewport, TextMetrics& consumerMetrics) {
+     if (!root) return;
+     ++g_layoutPass;
++    htmlayout::css::resetLengthMemo();
+     g_layoutStats = {};
+ 
+     // Everything below measures text through a memo that lives exactly as long as
