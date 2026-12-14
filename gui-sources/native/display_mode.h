@@ -31,6 +31,10 @@ struct browser_display {
     unsigned page_width, page_height;
     unsigned page_offset_y;                 /* чёрные полосы сверху при 16:10/5:4 */
 
+    /* Поля под оверскан телевизора: края кадра обрезаются, и текст у рамки
+     * уезжает за экран. 0 — как раньше; 16–24 px обычно достаточно. */
+    unsigned edge_inset;
+
     /* метрики интерфейса, производные от поверхности — чтобы HUD не уезжал */
     unsigned margin, top, footer, hud_line, brand_y, hud_y, tabs_y, toolbar_y,
              status_y, rule_offset, text_scale;
@@ -50,6 +54,10 @@ enum display_aspect_choice {
     DISPLAY_ASPECT_AUTO = 0, DISPLAY_ASPECT_16_9, DISPLAY_ASPECT_4_3,
     DISPLAY_ASPECT_16_10, DISPLAY_ASPECT_5_4, DISPLAY_ASPECT_COUNT
 };
+/* Поля под оверскан телевизора, 0..48 px. Значение переживает probe/apply_surface. */
+void browser_display_set_edge_inset(unsigned pixels);
+unsigned browser_display_edge_inset(void);
+
 void browser_display_set_choice(unsigned choice);
 unsigned browser_display_get_choice(void);
 const char *browser_display_choice_name(unsigned choice);

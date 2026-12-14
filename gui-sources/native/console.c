@@ -3033,6 +3033,14 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             }
             struct media_rect rect = media_fit(nav->image.width, nav->image.height, width, height,
                                               media_aspect, 0, 0, 0, true);
+
+        if (g_display.edge_inset && rect.width > 2 * g_display.edge_inset &&
+            rect.height > 2 * g_display.edge_inset) {
+            rect.x += (int)g_display.edge_inset;
+            rect.y += (int)g_display.edge_inset;
+            rect.width -= 2 * g_display.edge_inset;
+            rect.height -= 2 * g_display.edge_inset;
+        }
             pthread_mutex_lock(&image_mutex);
 #ifdef XB360_VIDEO_GPU_YUV
             bool drawn = present_video ? draw_video_yuv(&nav->image, width, height, rect) :
@@ -3074,9 +3082,15 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
          * показала приставка), интерфейс сверху с контрастным гало. */
         bool page_first = false;
         if (screen == SCREEN_BROWSER && panel == PAGE && !working && nav->image.pixels) {
-            struct media_rect rect = {0, g_display.page_offset_y ? g_display.page_offset_y : 0,
-                                      g_display.page_width ? g_display.page_width : width,
-                                      g_display.page_height ? g_display.page_height : height};
+            const unsigned inset = g_display.edge_inset;
+            unsigned page_w = g_display.page_width ? g_display.page_width : width;
+            unsigned page_h = g_display.page_height ? g_display.page_height : height;
+            if (inset && page_w > 2 * inset && page_h > 2 * inset) {
+                page_w -= 2 * inset;
+                page_h -= 2 * inset;
+            }
+            struct media_rect rect = {inset, (g_display.page_offset_y ? g_display.page_offset_y : 0) + inset,
+                                      page_w, page_h};
             pthread_mutex_lock(&image_mutex);
             if (nav->layout
 #ifdef XB360_VIDEO
@@ -3386,6 +3400,20 @@ int main(void)
                 else if (!strncmp(word, "5:4", 3)) browser_display_set_choice(DISPLAY_ASPECT_5_4);
             }
             fclose(setting);
+        }
+        /* Поля под оверскан: читаем до открытия дисплея, значение живёт в
+         * display_mode и переживает probe/apply_surface. */
+        {
+            FILE *edge_file = fopen("game:/edge.txt", "rb");
+            if (edge_file) {
+                char digits[8] = {0};
+                if (fgets(digits, sizeof(digits), edge_file))
+                    browser_display_set_edge_inset((unsigned)strtoul(digits, NULL, 10));
+                fclose(edge_file);
+            }
+            if (browser_display_edge_inset())
+                xsdk_log_write("display: edge inset=%u px (overscan)",
+                               browser_display_edge_inset());
         }
         /* Спрашиваем приставку, какой у неё вывод, и подстраиваемся ДО открытия
          * дисплея: на 4:3 просим letterbox-поверхность 1280x960. */

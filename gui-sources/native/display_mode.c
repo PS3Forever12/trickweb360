@@ -11,6 +11,20 @@
 
 static unsigned g_choice = DISPLAY_ASPECT_AUTO;
 
+/* Поля под оверскан телевизора. Живут в глобальной переменной, а не в структуре:
+ * probe() и apply_surface() делают memset структуры и затёрли бы значение. */
+static unsigned g_edge_inset;
+
+void browser_display_set_edge_inset(unsigned pixels)
+{
+    g_edge_inset = pixels > 48u ? 48u : pixels;
+}
+
+unsigned browser_display_edge_inset(void)
+{
+    return g_edge_inset;
+}
+
 void browser_display_set_choice(unsigned choice)
 {
     g_choice = choice < DISPLAY_ASPECT_COUNT ? choice : DISPLAY_ASPECT_AUTO;
@@ -155,6 +169,7 @@ void browser_display_apply_surface(struct browser_display *display, unsigned wid
     if (browser_display_get_choice() == DISPLAY_ASPECT_16_10 && height < 960)
         display->page_offset_y = 0;
     display->page_width = width;
+    display->edge_inset = g_edge_inset;
     display->page_height = height > 2 * display->page_offset_y ? height - 2 * display->page_offset_y : height;
 }
 
