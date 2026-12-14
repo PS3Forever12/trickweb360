@@ -15,6 +15,8 @@ bool browser_script_submit(struct script_run *run, lxb_dom_node_t *form,
 bool browser_script_take_validation_hint(struct script_run *run);
 bool browser_script_click(struct script_run *run, const char *id, bool *canceled);
 bool browser_script_timer_due(const struct script_run *run);
+/* A3: сколько раз watchdog прерывал скрипты за время работы браузера. */
+unsigned browser_script_watchdogs(void);
 bool browser_script_tick(struct script_run *run);
 void browser_script_close(struct script_run *run);
 #endif

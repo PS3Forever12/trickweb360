@@ -47,7 +47,9 @@ static int xbox_script_random(void *opaque, uint8_t *buffer, size_t length)
 
 enum {
     HEAP_LIMIT = 2 * 1024 * 1024, SOURCE_LIMIT = 64 * 1024, SCRIPT_LIMIT = 16,
-    EXTERNAL_LIMIT = 2, DOM_CALL_LIMIT = 256, JOB_LIMIT = 64, STACK_LIMIT = 96 * 1024, TIME_LIMIT_MS = 250
+    EXTERNAL_LIMIT = 2, DOM_CALL_LIMIT = 256, JOB_LIMIT = 64, STACK_LIMIT = 96 * 1024,
+    /* A3: watchdog на один скрипт страницы — по истечении interrupt прерывает QuickJS. */
+    WATCHDOG_MS = 500
 };
 
 enum { TIMER_CAPACITY = 24, TIMER_BATCH = 4 };
@@ -84,7 +86,9 @@ struct script_run {
     size_t allocated;
     uint64_t deadline;
     unsigned dom_calls;
-    unsigned interrupt_checks;
+    uint64_t watchdog_started;     /* начало текущего скрипта (A3 watchdog) */
+    unsigned watchdog_script;      /* 1..N — номер скрипта; 0 — событие/таймер */
+    bool watchdog_fired;           /* interrupt прервал скрипт по времени */
     JSRuntime *runtime;
     JSContext *context;
     JSValue dispatch;
@@ -155,12 +159,42 @@ static uint64_t now_ms(void)
     return (uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000;
 }
 
-/* QuickJS-NG 0.18: обработчик прерываний получает JSContext, а не JSRuntime. */
+/* A3: всего срабатываний watchdog на скриптах (для повтора layout без JS). */
+static unsigned script_watchdog_events;
+unsigned browser_script_watchdogs(void)
+{
+    return script_watchdog_events;
+}
+
+/* QuickJS-NG 0.18: обработчик прерываний получает JSContext, а не JSRuntime.
+ * A3: watchdog — единственная причина прерывания; флаг watchdog_fired ставится
+ * только для нумерованных скриптов страницы (watchdog_script != 0). */
 static int interrupt(JSContext *context, void *opaque)
 {
     (void)context;
     struct script_run *run = opaque;
-    return ++run->interrupt_checks > 512 || now_ms() >= run->deadline;
+    if (now_ms() >= run->deadline) {
+        if (run->watchdog_script)
+            run->watchdog_fired = true;
+        return 1;
+    }
+    return 0;
+}
+
+static bool script_time_expired(const struct script_run *run)
+{
+    return now_ms() >= run->deadline;
+}
+
+static void script_watchdog_log(uint64_t elapsed_ms, unsigned script)
+{
+#ifdef __XSDK__
+    xsdk_log_write("js: watchdog timeout ms=%llu script=%u",
+                   (unsigned long long)elapsed_ms, script);
+#else
+    printf("js: watchdog timeout ms=%llu script=%u\n",
+           (unsigned long long)elapsed_ms, script);
+#endif
 }
 
 static lxb_status_t first_match(lxb_dom_node_t *node, lxb_css_selector_specificity_t specificity, void *context)
@@ -515,7 +549,7 @@ static JSModuleDef *load_module(JSContext *ctx, const char *name, void *opaque)
     struct script_run *run = opaque;
     enum { MODULE_WAIT_MS = 4000, MODULE_TRANSFER_MS = 1200 };
     if (run->module_count >= MODULE_LIMIT || run->module_bytes >= MODULE_BYTES ||
-        run->module_wait_ms >= MODULE_WAIT_MS || interrupt(ctx, run)) {
+        run->module_wait_ms >= MODULE_WAIT_MS || script_time_expired(run)) {
         JS_ThrowRangeError(ctx, "Module budget exceeded");
         return NULL;
     }
@@ -701,7 +735,7 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
         snprintf(run->address, sizeof(run->address), "%s", address);
     snprintf(run->module_base, sizeof(run->module_base), "%s", module_base);
     run->started = now_ms();
-    run->deadline = run->started + TIME_LIMIT_MS;
+    run->deadline = run->started + WATCHDOG_MS;
     run->dom_calls = DOM_CALL_LIMIT;
     const JSRuntimeOptions options = {
         .version = JS_RUNTIME_OPTIONS_VERSION,
@@ -861,8 +895,14 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
         free_exception(ctx);
     } else {
         run->dispatch = ready;
-        for (size_t i = 0; i < count && !interrupt(ctx, run); ++i) {
+        bool watchdog_stopped = false;
+        for (size_t i = 0; i < count && !script_time_expired(run); ++i) {
             run->write_anchor = scripts[i].node;
+            /* A3: watchdog 500 мс на каждый скрипт страницы. */
+            run->watchdog_started = now_ms();
+            run->deadline = run->watchdog_started + WATCHDOG_MS;
+            run->watchdog_script = (unsigned)i + 1;
+            run->watchdog_fired = false;
             char filename[BROWSER_URL_BYTES + 24];
             if (scripts[i].url[0])
                 snprintf(filename, sizeof(filename), "%s", scripts[i].url);
@@ -885,15 +925,24 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
                      JS_PromiseState(ctx, result) == JS_PROMISE_FULFILLED)
                 ++metrics->ran;
             JS_FreeValue(ctx, result);
+            if (run->watchdog_fired) {
+                const uint64_t spent = now_ms() - run->watchdog_started;
+                script_watchdog_log(spent, run->watchdog_script);
+                ++script_watchdog_events;
+                watchdog_stopped = true;
+                break;
+            }
         }
+        run->watchdog_script = 0;
         run->write_anchor = NULL;
-        if (!interrupt(ctx, run)) {
+        run->deadline = now_ms() + WATCHDOG_MS;
+        if (!watchdog_stopped && !script_time_expired(run)) {
             JSValue result = JS_Call(ctx, ready, JS_UNDEFINED, 0, NULL);
             if (JS_IsException(result))
                 free_exception(ctx);
             JS_FreeValue(ctx, result);
         }
-        for (unsigned i = 0; i < JOB_LIMIT && !interrupt(ctx, run); ++i) {
+        for (unsigned i = 0; i < JOB_LIMIT && !watchdog_stopped && !script_time_expired(run); ++i) {
             JSContext *job_ctx = NULL;
             int result = JS_ExecutePendingJob(runtime, &job_ctx);
             if (result < 0 && job_ctx)
@@ -996,14 +1045,14 @@ static void begin_event(struct script_run *run)
 {
     JS_UpdateStackTop(run->runtime);
     run->deadline = now_ms() + 12;
-    run->interrupt_checks = 0;
+    run->watchdog_script = 0;
     run->dom_calls = DOM_CALL_LIMIT;
     run->changed = false;
 }
 
 static void finish_event(struct script_run *run)
 {
-    for (unsigned i = 0; i < JOB_LIMIT && !interrupt(run->context, run); ++i) {
+    for (unsigned i = 0; i < JOB_LIMIT && !script_time_expired(run); ++i) {
         JSContext *job = NULL;
         int status = JS_ExecutePendingJob(run->runtime, &job);
         if (status < 0 && job)
@@ -1033,7 +1082,7 @@ static void invalid_event(lxb_dom_node_t *control, void *context)
     const struct validation *validation = context;
     struct script_run *run = validation->run;
     bool canceled = false;
-    if (!interrupt(run->context, run))
+    if (!script_time_expired(run))
         call_event(run, control, false, NULL, true, &canceled);
     if (validation->report && !canceled)
         run->validation_hint = true;
@@ -1137,7 +1186,7 @@ bool browser_script_tick(struct script_run *run)
     const uint64_t now = now_ms();
     const uint32_t batch_end = run->next_timer;
     run->deadline = now + 12;
-    run->interrupt_checks = 0;
+    run->watchdog_script = 0;
     run->dom_calls = DOM_CALL_LIMIT;
     run->changed = false;
     JSContext *ctx = run->context;
@@ -1149,7 +1198,7 @@ bool browser_script_tick(struct script_run *run)
         JS_FreeValue(ctx, result);
     }
     script_fetch_poll(run->fetch);
-    for (unsigned i = 0; i < JOB_LIMIT && !interrupt(ctx, run); ++i) {
+    for (unsigned i = 0; i < JOB_LIMIT && !script_time_expired(run); ++i) {
         JSContext *job = NULL;
         int status = JS_ExecutePendingJob(run->runtime, &job);
         if (status < 0 && job)
@@ -1157,7 +1206,7 @@ bool browser_script_tick(struct script_run *run)
         if (status <= 0)
             break;
     }
-    for (unsigned count = 0; count < TIMER_BATCH && !interrupt(ctx, run); ++count) {
+    for (unsigned count = 0; count < TIMER_BATCH && !script_time_expired(run); ++count) {
         struct script_timer *next = NULL;
         for (unsigned i = 0; i < TIMER_CAPACITY; ++i) {
             struct script_timer *timer = &run->timers[i];
@@ -1184,7 +1233,7 @@ bool browser_script_tick(struct script_run *run)
         JS_FreeValue(ctx, result);
         JS_FreeValue(ctx, global);
         JS_FreeValue(ctx, callback);
-        for (unsigned i = 0; i < JOB_LIMIT && !interrupt(ctx, run); ++i) {
+        for (unsigned i = 0; i < JOB_LIMIT && !script_time_expired(run); ++i) {
             JSContext *job = NULL;
             int status = JS_ExecutePendingJob(run->runtime, &job);
             if (status < 0 && job)

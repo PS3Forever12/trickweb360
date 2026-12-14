@@ -595,6 +595,11 @@ static size_t append_body(char *data, size_t size, size_t count, void *context)
 static const char *accept_header(enum request_kind kind)
 {
     switch (kind) {
+    /* A3: страничные запросы шли без Accept; pspx.ru отвечает 401 Security Check
+     * на Chrome-UA без Accept. Заголовок как у настоящего браузера. */
+    case REQUEST_PAGE:
+    case REQUEST_BROWSER:
+        return "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
     case REQUEST_IMAGE:
         return "Accept: image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
     case REQUEST_CSS:

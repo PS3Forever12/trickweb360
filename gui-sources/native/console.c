@@ -13,6 +13,7 @@
 #include "html_preprocess.h"
 #include "charset.h"
 #include "gate.h"
+#include "page_script.h"
 #endif
 #ifdef XB360_VIDEO
 #include "video_mp4.h"
@@ -586,6 +587,67 @@ static size_t layout_allowed_bytes(size_t free_bytes)
     return allowed;
 }
 #endif
+
+/* A3: политика JavaScript. Страницы с числом узлов не больше порога получают JS
+ * автоматически (reason=budget); большие — только по префиксу js: (prefix) или
+ * по белому списку хостов hdd:/TrickWeb360/js-whitelist.txt (whitelist). */
+enum { JS_BUDGET_NODE_LIMIT = 3000 };
+
+static char js_ascii_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+/* Хост из URL против белого списка: по строке host, # — комментарий;
+ * запись pspx.ru совпадает и с www.pspx.ru. */
+static bool js_host_in_whitelist(const char *url)
+{
+    if (!url || !*url)
+        return false;
+    const char *scheme = strstr(url, "://");
+    const char *at = scheme ? scheme + 3 : url;
+    const size_t rest = strcspn(at, "/?#");
+    char host[128];
+    size_t used = 0;
+    for (size_t i = 0; i < rest; ++i) {
+        const char c = at[i];
+        if (c == '@') { used = 0; continue; }   /* userinfo перед хостом */
+        if (c == ':') break;                     /* порт не входит в host */
+        if (used + 1 >= sizeof(host))
+            return false;
+        host[used++] = js_ascii_lower(c);
+    }
+    host[used] = 0;
+    if (!used)
+        return false;
+    FILE *file = fopen("hdd:/TrickWeb360/js-whitelist.txt", "rb");
+    if (!file)
+        return false;
+    bool match = false;
+    char line[256];
+    while (!match && fgets(line, sizeof(line), file)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') ++s;
+        char *e = s + strlen(s);
+        while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) --e;
+        *e = 0;
+        if (!*s || *s == '#')
+            continue;
+        char entry[128];
+        size_t n = 0;
+        for (; s[n] && n + 1 < sizeof(entry); ++n)
+            entry[n] = js_ascii_lower(s[n]);
+        entry[n] = 0;
+        if (!n)
+            continue;
+        if (used == n)
+            match = memcmp(host, entry, n) == 0;
+        else if (used > n && host[used - n - 1] == '.' && memcmp(host + used - n, entry, n) == 0)
+            match = true;
+    }
+    fclose(file);
+    return match;
+}
 
 static void *navigate(void *context)
 {
@@ -1198,6 +1260,22 @@ static void *navigate(void *context)
         xsdk_log_write("html: prepass failed bytes=%zu", page.size);
     }
 #endif
+#ifdef XB360_LEXBOR
+    /* A3: политика JS. Приоритет: префикс js: → белый список → бюджет узлов. */
+    bool js_enabled = false;
+    const char *js_reason = "budget";
+    if (scripts) {
+        js_enabled = true;
+        js_reason = "prefix";
+    } else if (js_host_in_whitelist(nav->effective_url)) {
+        js_enabled = true;
+        js_reason = "whitelist";
+    } else if (nav->dom_nodes <= (unsigned)JS_BUDGET_NODE_LIMIT) {
+        js_enabled = true;
+    }
+    xsdk_log_write("js: policy nodes=%u enabled=%d reason=%s",
+                   nav->dom_nodes, js_enabled ? 1 : 0, js_reason);
+#endif
     xsdk_log_write("site: prepared t=%llu", (unsigned long long)monotonic_ms());
     if (atomic_load(&nav->cancel)) {
         free_page(&page);
@@ -1209,10 +1287,16 @@ static void *navigate(void *context)
     layout_resource_deadline = layout_started + 15000;
 #ifdef XB360_LEXBOR
     render_html_with_links(page.body, page.size, nav->result, sizeof(nav->result), &nav->links);
-    if (page_ok && (scripts || site_mode)) {
+    if (page_ok && js_enabled) {
         struct page_resource_context context = {&page, &nav->links};
+        const unsigned watchdogs_before = browser_script_watchdogs();
         nav->live = live_markup_open(page.body, page.size, load_page_script, &context, nav->effective_url);
-        if (nav->live && !snapshot_layout(nav, nav->effective_url, true)) {
+        if (nav->live && browser_script_watchdogs() != watchdogs_before) {
+            /* A3: watchdog прервал скрипт — страница перерисовывается без JS:
+             * live-дерево выбрасываем, ниже обычный layout по исходному HTML. */
+            live_markup_close(nav->live);
+            nav->live = NULL;
+        } else if (nav->live && !snapshot_layout(nav, nav->effective_url, true)) {
             live_markup_close(nav->live);
             nav->live = NULL;
         }
