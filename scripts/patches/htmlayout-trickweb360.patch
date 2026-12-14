@@ -60,7 +60,7 @@ index b18a569..e713744 100644
  
  #ifdef __cplusplus
 diff --git a/src/c_api/htmlayout_c.cpp b/src/c_api/htmlayout_c.cpp
-index 1ec4c8c..7869d51 100644
+index 1ec4c8c..4611e39 100644
 --- a/src/c_api/htmlayout_c.cpp
 +++ b/src/c_api/htmlayout_c.cpp
 @@ -1,10 +1,13 @@
@@ -395,7 +395,7 @@ index 1ec4c8c..7869d51 100644
      }
  }
  
-@@ -588,15 +661,67 @@ HTMLAYOUT_API void hl_document_layout_incremental(hl_document* doc, float viewpo
+@@ -588,15 +661,71 @@ HTMLAYOUT_API void hl_document_layout_incremental(hl_document* doc, float viewpo
          doc->resolveAll(viewport_w, viewport_h, true);
          BridgeTextMetrics tm(metrics);
          layoutTree(static_cast<LayoutNode*>(doc->root), Viewport{viewport_w, viewport_h}, tm);
@@ -452,7 +452,11 @@ index 1ec4c8c..7869d51 100644
 +    out->fail_width = s.reuseFailAvailW;
 +    out->fail_height = s.reuseFailAvailH;
 +    out->fail_override = s.reuseFailOverride;
-+    htmlayout::css::lengthMemoStats(&out->length_calls, &out->length_hits, &out->length_us);
++    uint64_t lc = 0, lh = 0, lu = 0;
++    htmlayout::css::lengthMemoStats(&lc, &lh, &lu);
++    out->length_calls = lc;
++    out->length_hits = lh;
++    out->length_us = lu;
 +    return true;
 +}
 +
@@ -465,7 +469,7 @@ index 1ec4c8c..7869d51 100644
      }
  }
  
-@@ -654,17 +779,38 @@ HTMLAYOUT_API const char* hl_node_get_style(const hl_node* node, const char* pro
+@@ -654,17 +783,38 @@ HTMLAYOUT_API const char* hl_node_get_style(const hl_node* node, const char* pro
          }
          auto it = node->style.find(prop);
          return it != node->style.end() ? it->second.c_str() : nullptr;
@@ -506,7 +510,7 @@ index 1ec4c8c..7869d51 100644
          return nullptr;
      }
  }
-@@ -679,7 +825,7 @@ HTMLAYOUT_API bool hl_parse_color(const char* css_color, hl_color* out) {
+@@ -679,7 +829,7 @@ HTMLAYOUT_API bool hl_parse_color(const char* css_color, hl_color* out) {
          out->b = c.b;
          out->a = c.a;
          return true;
