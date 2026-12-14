@@ -259,6 +259,49 @@ struct glyph_cache {
     }
 };
 
+/* ---------- отладочные флаги ---------- */
+
+/* Окружения на приставке нет: getenv там всегда NULL. Поэтому рядом с .xex
+ * можно положить debug.txt с любым числом слов:
+ *   paint  — строки DEBUG BLOCK/TABLE/INPUT/HEADING при сборе списка
+ *   tree   — строка каждые 256 узлов при построении дерева
+ *   dump   — дамп первых элементов списка отрисовки
+ * Файл читается один раз, при первом обращении. */
+struct debug_flags {
+    bool paint = false;
+    bool tree = false;
+    bool dump = false;
+};
+
+inline const debug_flags &debug_options()
+{
+    static const debug_flags options = []() -> debug_flags {
+        debug_flags flags;
+        const char *const paths[] = {"debug.txt", "game:/debug.txt"};
+        for (const char *path : paths) {
+            FILE *file = std::fopen(path, "rb");
+            if (!file)
+                continue;
+            char word[32];
+            while (std::fscanf(file, "%31s", word) == 1) {
+                if (!std::strcmp(word, "paint"))
+                    flags.paint = true;
+                else if (!std::strcmp(word, "tree"))
+                    flags.tree = true;
+                else if (!std::strcmp(word, "dump"))
+                    flags.dump = true;
+            }
+            std::fclose(file);
+            break;
+        }
+        flags.paint = flags.paint || std::getenv("HL_DEBUG_PAINT") != nullptr;
+        flags.tree = flags.tree || std::getenv("HL_TREE_LOG") != nullptr;
+        flags.dump = flags.dump || std::getenv("HL_DUMP") != nullptr;
+        return flags;
+    }();
+    return options;
+}
+
 /* ---------- цвета и длины из computed style ---------- */
 
 bool parse_color(const char *value, uint32_t *out)   /* 0xAARRGGBB */
@@ -1736,8 +1779,8 @@ struct engine {
     /* Подробные DEBUG-строки про блоки/таблицы/поля стоили больше, чем весь
      * остальной сбор списка: каждая строка — синхронная запись на флешку
      * (~17 мс), их набегало до 190. Включаются только переменной окружения. */
-    bool debug_paint = std::getenv("HL_DEBUG_PAINT") != nullptr;
-    bool tree_logging = std::getenv("HL_TREE_LOG") != nullptr;
+    const bool debug_paint = debug_options().paint;
+    const bool tree_logging = debug_options().tree;
     unsigned debug_tables = 0, debug_floats = 0, debug_inputs = 0;
     unsigned debug_headings = 0, debug_articles = 0;
     std::unordered_map<hl_node *, float> input_paint_right;
@@ -2810,6 +2853,8 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
                     ++shadowed;
             }
             log("layout: extras rounded=%u gradients=%u shadows=%u", rounded, shaded, shadowed);
+        if (const unsigned long long api_errors = hl_api_error_count())
+            log("layout: api_errors=%llu", api_errors);
         }
         log("layout: text runs=%u pushed=%u no-text=%u empty=%u no-width=%u clip-empty=%u hidden=%u nobox=%u display-none=%u",
             e->stat_runs, e->stat_run_pushed, e->stat_run_no_text, e->stat_run_empty, e->stat_run_no_width,
@@ -2844,7 +2889,7 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         log("layout: images requested=%u decoded=%u fetch_failed=%u decode_failed=%u skipped=%u drawn=%u culled=%u",
             e->images_requested, e->images_decoded, e->images_failed, 0u, e->images_skipped, e->items_drawn,
             e->items_culled);
-        if (std::getenv("HL_DUMP")) {
+        if (debug_options().dump) {
             /* отладка на хосте: первые элементы по Y — видно, где начинается текст */
             std::vector<const paint_item *> top;
             for (const auto &item : e->items)

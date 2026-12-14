@@ -1,8 +1,8 @@
 diff --git a/include/htmlayout/htmlayout_c.h b/include/htmlayout/htmlayout_c.h
-index b18a569..038faa6 100644
+index b18a569..e713744 100644
 --- a/include/htmlayout/htmlayout_c.h
 +++ b/include/htmlayout/htmlayout_c.h
-@@ -141,12 +141,37 @@ HTMLAYOUT_API void hl_document_add_ua_stylesheet(hl_document* doc);
+@@ -141,12 +141,40 @@ HTMLAYOUT_API void hl_document_add_ua_stylesheet(hl_document* doc);
  HTMLAYOUT_API void hl_document_add_stylesheet(hl_document* doc, const char* css_text);
  HTMLAYOUT_API void hl_document_clear_stylesheets(hl_document* doc);
  HTMLAYOUT_API void hl_document_resolve_styles(hl_document* doc);
@@ -32,6 +32,9 @@ index b18a569..038faa6 100644
 +                                            unsigned* nodes, unsigned* text_nodes);
 +
 +/* Время сопоставления правил и сборки ComputedStyle за последний каскад. */
++/* Сколько исключений было подавлено на границе C-API (диагностика). */
++HTMLAYOUT_API unsigned long long hl_api_error_count(void);
++
 +HTMLAYOUT_API void hl_cascade_timing(double* match_ms, double* build_ms);
 +HTMLAYOUT_API void hl_cascade_counts(double* rules_total, unsigned long long* candidates,
 +                                     unsigned long long* elements, unsigned long long* multi_chain);
@@ -40,7 +43,7 @@ index b18a569..038faa6 100644
  
  HTMLAYOUT_API void hl_node_mark_dirty(hl_node* node);
  HTMLAYOUT_API void hl_node_mark_subtree_dirty(hl_node* node);
-@@ -156,7 +181,15 @@ HTMLAYOUT_API bool hl_node_get_box(const hl_node* node, hl_box* out);
+@@ -156,7 +184,15 @@ HTMLAYOUT_API bool hl_node_get_box(const hl_node* node, hl_box* out);
  HTMLAYOUT_API size_t hl_node_text_run_count(const hl_node* node);
  HTMLAYOUT_API bool hl_node_get_text_run(const hl_node* node, size_t index, hl_text_run* out);
  HTMLAYOUT_API const char* hl_node_get_style(const hl_node* node, const char* prop_name);
@@ -57,11 +60,12 @@ index b18a569..038faa6 100644
  
  #ifdef __cplusplus
 diff --git a/src/c_api/htmlayout_c.cpp b/src/c_api/htmlayout_c.cpp
-index 1ec4c8c..5c48009 100644
+index 1ec4c8c..7869d51 100644
 --- a/src/c_api/htmlayout_c.cpp
 +++ b/src/c_api/htmlayout_c.cpp
-@@ -1,10 +1,12 @@
+@@ -1,10 +1,13 @@
  #include "htmlayout/htmlayout_c.h"
++#include <atomic>
 +#include <chrono>
  
  #include "css/cascade.h"
@@ -73,7 +77,7 @@ index 1ec4c8c..5c48009 100644
  #include "layout/box.h"
  
  #include <algorithm>
-@@ -16,6 +18,15 @@
+@@ -16,6 +19,15 @@
  #include <string_view>
  #include <vector>
  
@@ -89,7 +93,23 @@ index 1ec4c8c..5c48009 100644
  namespace {
  
  using htmlayout::css::Cascade;
-@@ -148,36 +159,47 @@ struct hl_node final : public ElementAdapter, public LayoutAdapter {
+@@ -38,6 +50,15 @@ using htmlayout::layout::layoutTree;
+ using htmlayout::layout::markDirty;
+ using htmlayout::layout::markSubtreeDirty;
+ 
++/* Счётчик подавленных исключений на C-API. Раньше catch(...) молчал: кривая
++ * страница давала пустой layout без единой строки о причине. Теперь их число
++ * видно в статистике, а сами исключения по-прежнему не выходят за API. */
++static std::atomic<uint64_t> g_api_errors{0};
++
++static inline void api_error_seen() {
++    g_api_errors.fetch_add(1, std::memory_order_relaxed);
++}
++
+ struct ElementAdapter : public ElementRef {
+     virtual ElementRef* adaptElemParent() const = 0;
+     virtual std::span<ElementRef* const> adaptElemChildren() const = 0;
+@@ -148,36 +169,47 @@ struct hl_node final : public ElementAdapter, public LayoutAdapter {
          return false;
      }
      int childIndex() const override {
@@ -156,7 +176,7 @@ index 1ec4c8c..5c48009 100644
      }
      bool forEachAttribute(AttributeVisitor fn, void* ctx) const override {
          if (!fn) return true;
-@@ -211,7 +233,16 @@ struct hl_node final : public ElementAdapter, public LayoutAdapter {
+@@ -211,7 +243,16 @@ struct hl_node final : public ElementAdapter, public LayoutAdapter {
          return true;
      }
  
@@ -173,7 +193,7 @@ index 1ec4c8c..5c48009 100644
          elementChildren.clear();
          layoutChildren.clear();
          elementChildren.reserve(allChildren.size());
-@@ -235,6 +266,12 @@ struct hl_document {
+@@ -235,6 +276,12 @@ struct hl_document {
      bool stylesDirty = true;
      float lastMediaW = 0.0f;
      float lastMediaH = 0.0f;
@@ -186,7 +206,7 @@ index 1ec4c8c..5c48009 100644
  
      void rebuildCascade(float vw, float vh) {
          cascade.clear();
-@@ -255,6 +292,7 @@ struct hl_document {
+@@ -255,6 +302,7 @@ struct hl_document {
  
      void resolveSubtree(hl_node* node, const ComputedStyle* parentStyle, bool markChanged) {
          if (!node) return;
@@ -194,7 +214,7 @@ index 1ec4c8c..5c48009 100644
          if (!node->isText) {
              ComputedStyle next = cascade.resolve(*static_cast<const ElementRef*>(node),
                                                   node->inlineStyle, parentStyle);
-@@ -266,20 +304,37 @@ struct hl_document {
+@@ -266,20 +314,37 @@ struct hl_document {
                  resolveSubtree(child, &node->style, markChanged);
              }
          } else if (parentStyle) {
@@ -232,22 +252,155 @@ index 1ec4c8c..5c48009 100644
              stylesDirty = false;
          }
      }
-@@ -569,6 +624,14 @@ HTMLAYOUT_API void hl_document_resolve_styles(hl_document* doc) {
+@@ -298,7 +363,7 @@ HTMLAYOUT_API int hl_version_patch(void) { return HTMLAYOUT_VERSION_PATCH; }
+ HTMLAYOUT_API hl_document* hl_document_create(void) {
+     try {
+         return new hl_document();
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+         return nullptr;
+     }
+ }
+@@ -318,7 +383,7 @@ HTMLAYOUT_API hl_node* hl_node_create_element(hl_document* doc, const char* tag)
+         doc->nodes.push_back(std::move(node));
+         doc->stylesDirty = true;
+         return ptr;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+         return nullptr;
+     }
+ }
+@@ -333,7 +398,7 @@ HTMLAYOUT_API hl_node* hl_node_create_text(hl_document* doc, const char* text) {
+         hl_node* ptr = node.get();
+         doc->nodes.push_back(std::move(node));
+         return ptr;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+         return nullptr;
+     }
+ }
+@@ -352,7 +417,7 @@ HTMLAYOUT_API bool hl_node_append_child(hl_node* parent, hl_node* child) {
+         markDirty(static_cast<LayoutNode*>(parent));
+         if (parent->doc) parent->doc->stylesDirty = true;
+         return true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+         return false;
+     }
+ }
+@@ -368,7 +433,7 @@ HTMLAYOUT_API bool hl_node_remove_child(hl_node* parent, hl_node* child) {
+         markDirty(static_cast<LayoutNode*>(parent));
+         if (parent->doc) parent->doc->stylesDirty = true;
+         return true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+         return false;
+     }
+ }
+@@ -419,7 +484,7 @@ HTMLAYOUT_API void hl_node_set_id(hl_node* node, const char* id) {
+             node->attrs["id"] = node->elemId;
+         }
+         if (node->doc) node->doc->stylesDirty = true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
      }
  }
  
+@@ -433,7 +498,7 @@ HTMLAYOUT_API void hl_node_set_class(hl_node* node, const char* cls) {
+             node->attrs["class"] = node->classes;
+         }
+         if (node->doc) node->doc->stylesDirty = true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -452,7 +517,7 @@ HTMLAYOUT_API void hl_node_set_attr(hl_node* node, const char* name, const char*
+         node->attrs[std::move(key)] = std::move(val);
+         markDirty(static_cast<LayoutNode*>(node));
+         if (node->doc) node->doc->stylesDirty = true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -470,7 +535,7 @@ HTMLAYOUT_API void hl_node_remove_attr(hl_node* node, const char* name) {
+         node->attrs.erase(key);
+         markDirty(static_cast<LayoutNode*>(node));
+         if (node->doc) node->doc->stylesDirty = true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -480,7 +545,7 @@ HTMLAYOUT_API void hl_node_set_inline_style(hl_node* node, const char* css_text)
+         node->inlineStyle = css_text ? css_text : "";
+         markDirty(static_cast<LayoutNode*>(node));
+         if (node->doc) node->doc->stylesDirty = true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -492,7 +557,7 @@ HTMLAYOUT_API void hl_node_set_text(hl_node* node, const char* text) {
+         if (node->parentNode) {
+             markDirty(static_cast<LayoutNode*>(node->parentNode));
+         }
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -536,7 +601,7 @@ HTMLAYOUT_API void hl_document_add_ua_stylesheet(hl_document* doc) {
+         doc->sheets.push_back(std::move(entry));
+         doc->cascadeDirty = true;
+         doc->stylesDirty = true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -549,7 +614,7 @@ HTMLAYOUT_API void hl_document_add_stylesheet(hl_document* doc, const char* css_
+         doc->sheets.push_back(std::move(entry));
+         doc->cascadeDirty = true;
+         doc->stylesDirty = true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -565,7 +630,15 @@ HTMLAYOUT_API void hl_document_resolve_styles(hl_document* doc) {
+     if (!doc) return;
+     try {
+         doc->resolveAll(doc->lastMediaW, doc->lastMediaH, true);
+-    } catch (...) {
++    } catch (...) { api_error_seen();
++    }
++}
++
 +HTMLAYOUT_API void hl_document_resolve_styles_at(hl_document* doc, float viewport_w, float viewport_h) {
 +    if (!doc) return;
 +    try {
 +        doc->resolveAll(viewport_w, viewport_h, false);
-+    } catch (...) {
-+    }
-+}
-+
- HTMLAYOUT_API void hl_document_layout(hl_document* doc, float viewport_w, float viewport_h,
-                                       const hl_text_metrics* metrics) {
-     if (!doc || !doc->root) return;
-@@ -592,6 +655,54 @@ HTMLAYOUT_API void hl_document_layout_incremental(hl_document* doc, float viewpo
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -577,7 +650,7 @@ HTMLAYOUT_API void hl_document_layout(hl_document* doc, float viewport_w, float
+         markSubtreeDirty(static_cast<LayoutNode*>(doc->root));
+         BridgeTextMetrics tm(metrics);
+         layoutTree(static_cast<LayoutNode*>(doc->root), Viewport{viewport_w, viewport_h}, tm);
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -588,15 +661,67 @@ HTMLAYOUT_API void hl_document_layout_incremental(hl_document* doc, float viewpo
+         doc->resolveAll(viewport_w, viewport_h, true);
+         BridgeTextMetrics tm(metrics);
+         layoutTree(static_cast<LayoutNode*>(doc->root), Viewport{viewport_w, viewport_h}, tm);
+-    } catch (...) {
++    } catch (...) { api_error_seen();
      }
  }
  
@@ -257,6 +410,10 @@ index 1ec4c8c..5c48009 100644
 +    if (candidates) *candidates = htmlayout::css::g_cascadeCandidates;
 +    if (elements) *elements = htmlayout::css::g_cascadeElements;
 +    if (multi_chain) *multi_chain = htmlayout::css::g_cascadeMultiChain;
++}
++
++HTMLAYOUT_API unsigned long long hl_api_error_count(void) {
++    return g_api_errors.load(std::memory_order_relaxed);
 +}
 +
 +HTMLAYOUT_API void hl_cascade_timing(double* match_ms, double* build_ms) {
@@ -302,7 +459,19 @@ index 1ec4c8c..5c48009 100644
  HTMLAYOUT_API void hl_document_apply_overflow_clipping(hl_document* doc) {
      if (!doc || !doc->root) return;
      try {
-@@ -659,6 +770,15 @@ HTMLAYOUT_API const char* hl_node_get_style(const hl_node* node, const char* pro
+         applyOverflowClipping(static_cast<LayoutNode*>(doc->root));
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+     }
+ }
+ 
+@@ -654,17 +779,38 @@ HTMLAYOUT_API const char* hl_node_get_style(const hl_node* node, const char* pro
+         }
+         auto it = node->style.find(prop);
+         return it != node->style.end() ? it->second.c_str() : nullptr;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+         return nullptr;
      }
  }
  
@@ -318,10 +487,14 @@ index 1ec4c8c..5c48009 100644
  HTMLAYOUT_API hl_node* hl_document_hit_test(hl_document* doc, float x, float y) {
      if (!doc || !doc->root) return nullptr;
      try {
-@@ -669,6 +789,18 @@ HTMLAYOUT_API hl_node* hl_document_hit_test(hl_document* doc, float x, float y)
-     }
- }
- 
+         LayoutNode* hit = hitTest(static_cast<LayoutNode*>(doc->root), x, y);
+         return static_cast<hl_node*>(hit);
+-    } catch (...) {
++    } catch (...) { api_error_seen();
++        return nullptr;
++    }
++}
++
 +HTMLAYOUT_API hl_node* hl_document_hit_test_viewport(hl_document* doc, float x, float y,
 +                                                     float scroll_x, float scroll_y) {
 +    if (!doc || !doc->root) return nullptr;
@@ -329,14 +502,19 @@ index 1ec4c8c..5c48009 100644
 +        LayoutNode* hit = hitTest(static_cast<LayoutNode*>(doc->root),
 +                                  x + scroll_x, y + scroll_y, scroll_x, scroll_y);
 +        return static_cast<hl_node*>(hit);
-+    } catch (...) {
-+        return nullptr;
-+    }
-+}
-+
- HTMLAYOUT_API bool hl_parse_color(const char* css_color, hl_color* out) {
-     if (!css_color || !out) return false;
-     try {
++    } catch (...) { api_error_seen();
+         return nullptr;
+     }
+ }
+@@ -679,7 +825,7 @@ HTMLAYOUT_API bool hl_parse_color(const char* css_color, hl_color* out) {
+         out->b = c.b;
+         out->a = c.a;
+         return true;
+-    } catch (...) {
++    } catch (...) { api_error_seen();
+         return false;
+     }
+ }
 diff --git a/src/css/cascade.cpp b/src/css/cascade.cpp
 index 58cf4f4..e37e2d9 100644
 --- a/src/css/cascade.cpp

@@ -56,8 +56,13 @@ if(NETSURF_CPU_FRAME)
     endif()
     find_library(L5_NSBMP NAMES nsbmp PATHS "${NETSURF_PREFIX}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
     target_link_libraries(TrickWeb360-L1 PRIVATE "${L5_NSBMP}")
-    target_link_options(TrickWeb360-L1 PRIVATE -Wl,--wrap=layout_document -Wl,--wrap=plutovg_blend
-        -Wl,--wrap=plutovg_span_buffer_intersect)
+    # --wrap перехватывает символы для профилирования P7. Это отладочный приём:
+    # в обычной сборке его быть не должно, поэтому только по явному флагу.
+    option(NETSURF_PROFILE_WRAP "Профилировать layout_document/plutovg через linker --wrap" OFF)
+    if(NETSURF_PROFILE_WRAP)
+        target_link_options(TrickWeb360-L1 PRIVATE -Wl,--wrap=layout_document -Wl,--wrap=plutovg_blend
+            -Wl,--wrap=plutovg_span_buffer_intersect)
+    endif()
     set(L5_PLUTOVG_DIR "" CACHE PATH "PlutoVG source tree")
     set(L5_PLUTOSVG_DIR "" CACHE PATH "PlutoSVG source tree")
     set(L5_IMAGE_WEBP_DIR "" CACHE PATH "Optional libwebp source tree")

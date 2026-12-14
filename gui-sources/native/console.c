@@ -703,7 +703,7 @@ static void *navigate(void *context)
                 goto done;
             }
         } else {
-            strcpy(nav->url, text);
+            snprintf(nav->url, sizeof(nav->url), "%s", text);
         }
     }
 
@@ -991,7 +991,7 @@ static void *navigate(void *context)
     if (!native_form && !stream && !strncmp(address, search_prefix, sizeof(search_prefix) - 1)) {
         refresh_browser_ca();
         load_search_results(nav, address, address + sizeof(search_prefix) - 1);
-        strcpy(nav->url, address);
+        snprintf(nav->url, sizeof(nav->url), "%s", address);
         goto report;
     }
 #endif
@@ -1675,7 +1675,7 @@ static bool open_page_link(struct navigation *nav, size_t index)
     if ((!strcmp(nav->url, "about:test34") || !strcmp(nav->url, "about:test31") ||
          !strcmp(nav->url, "about:test30")) &&
         !strcmp(href, "about:gif")) {
-        strcpy(nav->url, href);
+        snprintf(nav->url, sizeof(nav->url), "%s", href);
         return true;
     }
     const char *base = nav->effective_url[0] ? nav->effective_url : nav->url;
@@ -2628,7 +2628,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                     ((!strcmp(nav->url, "about:test38") || !strcmp(nav->url, "about:test39") ||
                                       !strcmp(nav->url, "about:test40")) &&
                                      !strcmp(href, "about:test37"))) {
-                                    strcpy(nav->url, href);
+                                    snprintf(nav->url, sizeof(nav->url), "%s", href);
                                     submit = true;
                                 } else {
                                     const char *prefix = nav->live ? "site:js:" :
@@ -2650,7 +2650,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                     }
                                 }
                             } else if (nav->live && id[0]) {
-                                strcpy(nav->live_event, id);
+                                snprintf(nav->live_event, sizeof(nav->live_event), "%s", id);
                                 submit = true;
                             } else {
                                 snprintf(page_hint, sizeof(page_hint),
