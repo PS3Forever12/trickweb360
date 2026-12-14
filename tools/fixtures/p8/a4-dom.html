@@ -1,0 +1,89 @@
+<!doctype html>
+<html><head><title>A4 DOM test</title></head><body>
+<p id="rect"></p>
+<div id="x" class="base">seed</div>
+<div class="item">one</div>
+<div class="item">two</div>
+<div class="item">three</div>
+<form id="f" name="mainForm" action="/post" method="post"><input name="q" value="v"></form>
+<form id="g" name="second" action="/get"><input name="r" value="w"></form>
+<pre id="out"></pre>
+<script>
+const results = [];
+function check(name, ok) { results.push((ok ? 'PASS ' : 'FAIL ') + name); }
+try {
+  const x = document.getElementById('x');
+  x.innerHTML = '<b>hi</b>';
+  check('innerHTML set', x.innerHTML === '<b>hi</b>' && x.firstChild.tagName === 'B' &&
+    x.firstChild.textContent === 'hi');
+  check('innerHTML get', x.innerHTML.toLowerCase().startsWith('<b>hi</b>'));
+  x.classList.add('a');
+  check('classList.add', x.classList.contains('a') && x.className === 'base a');
+  x.classList.toggle('b');
+  x.classList.remove('a');
+  check('classList toggle/remove', !x.classList.contains('a') && x.classList.contains('b'));
+  x.dataset.foo = '1';
+  x.dataset.longName = '2';
+  check('dataset', x.dataset.foo === '1' && x.getAttribute('data-foo') === '1' &&
+    x.getAttribute('data-long-name') === '2' && x.dataset.longName === '2');
+  delete x.dataset.foo;
+  check('dataset delete', x.dataset.foo === undefined && !x.hasAttribute('data-foo'));
+  check('querySelectorAll', document.querySelectorAll('.item').length === 3);
+  const items = document.querySelectorAll('.item');
+  check('element querySelectorAll', items[0].parentNode.querySelectorAll('.item').length === 3);
+  check('element querySelector', items[1].parentNode.querySelector('.item') === items[0] &&
+    items[1].parentNode.querySelectorAll('.missing').length === 0);
+  const y = document.createElement('span');
+  y.textContent = 'new';
+  const z = document.createTextNode('text');
+  x.appendChild(y);
+  x.insertBefore(z, y);
+  check('create/append/insert', x.children.length === 2 && x.childNodes.length === 3 &&
+    x.childNodes[1] === z && x.childNodes[2] === y);
+  const w = document.createElement('i');
+  x.replaceChild(w, y);
+  check('replaceChild', w.parentNode === x && y.parentNode === null && x.children[1] === w);
+  x.removeChild(z);
+  check('removeChild', x.childNodes.length === 2 && z.parentNode === null);
+  x.setAttribute('data-k', 'v');
+  x.style.color = 'red';
+  x.style.setProperty('font-weight', 'bold');
+  check('style', x.style.color === 'red' && x.style.getPropertyValue('font-weight') === 'bold');
+  check('attributes', x.getAttribute('data-k') === 'v');
+  x.removeAttribute('data-k');
+  check('removeAttribute', !x.hasAttribute('data-k'));
+  check('closest/matches', items[1].closest('body') === document.body && items[1].matches('.item') &&
+    !items[1].matches('.other'));
+  check('document.forms', document.forms.length === 2 &&
+    document.forms.mainForm === document.getElementById('f') &&
+    document.forms['second'] === document.getElementById('g') &&
+    document.forms.namedItem('mainForm') === document.getElementById('f') &&
+    document.forms[1] === document.getElementById('g'));
+  check('document body/head/title', document.body.tagName === 'BODY' &&
+    document.head.tagName === 'HEAD' && document.title === 'A4 DOM test');
+  const rect = x.getBoundingClientRect();
+  check('getBoundingClientRect', typeof rect.width === 'number' && rect.width >= 0 &&
+    typeof rect.top === 'number' && rect.right === rect.left + rect.width &&
+    rect.bottom === rect.top + rect.height);
+} catch (error) {
+  results.push('FAIL exception ' + error);
+}
+document.getElementById('out').textContent = results.join('\n');
+setTimeout(() => {
+  let rectInfo = '';
+  try {
+    const r = document.getElementById('x').getBoundingClientRect();
+    results.push((typeof r.width === 'number' && r.right === r.left + r.width &&
+      r.bottom === r.top + r.height ? 'PASS ' : 'FAIL ') + 'rect after layout');
+    rectInfo = 'RECT ' + Math.round(r.width) + 'x' + Math.round(r.height) +
+      ' at ' + Math.round(r.left) + ',' + Math.round(r.top);
+  } catch (error) {
+    results.push('FAIL rect after layout ' + error);
+  }
+  const passed = results.filter(x => x.startsWith('PASS ')).length;
+  document.getElementById('out').textContent = results.join('\n') + '\n' + rectInfo + '\n' +
+    (passed === results.length ? 'PASS ' : 'FAIL ') + passed + '/' + results.length;
+  document.getElementById('rect').textContent = rectInfo + ' ' + passed + '/' + results.length;
+}, 30);
+</script>
+</body></html>
