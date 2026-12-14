@@ -396,7 +396,13 @@
     "get cookie(){return readCookie();},\n" \
     "set cookie(value){writeCookie(value);},\n" \
     "get documentElement(){return wrap(tree(9,null));},\n" \
-    "get body(){return node('body',true);}\n" \
+    "get body(){return node('body',true);},\n" \
+    "get forms(){\n" \
+    "const list=tree(8,null,'form').map(wrap);\n" \
+    "const namedItem=name=>{name=String(name);return name?list.find(n=>n.id===name||n.getAttribute('name')===name)??null:null;};\n" \
+    "Object.defineProperties(list,{item:{value:i=>list[i]??null},namedItem:{value:namedItem}});\n" \
+    "return new Proxy(list,{get:(target,name)=>name in target?target[name]:typeof name==='string'?namedItem(name)??undefined:undefined});\n" \
+    "}\n" \
     "});\n" \
     "Object.assign(globalThis,eventMethods);installHandlers(globalThis);installBrowserGlobals();\n" \
     "}\n" \
