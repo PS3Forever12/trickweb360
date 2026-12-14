@@ -304,6 +304,51 @@ static JSValue dom_write(JSContext *ctx, struct script_run *run, JSValueConst va
     return JS_UNDEFINED;
 }
 
+/* A4: внутренний атрибут data-xbw-node не должен попадать в innerHTML:
+ * на время сериализации снимаем его с поддерева и возвращаем обратно. */
+struct dom_saved_serial {
+    lxb_dom_node_t *node;
+    char *value;
+    size_t length;
+};
+struct dom_serial_strip {
+    struct dom_saved_serial *items;
+    size_t count, capacity;
+};
+static void dom_strip_serials(lxb_dom_node_t *node, struct dom_serial_strip *strip)
+{
+    if (node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+        size_t length = 0;
+        lxb_dom_element_t *element = lxb_dom_interface_element(node);
+        const lxb_char_t *value = lxb_dom_element_get_attribute(element,
+            (const lxb_char_t *)"data-xbw-node", 13, &length);
+        if (value && strip->count < strip->capacity) {
+            char *copy = malloc(length + 1);
+            if (copy) {
+                memcpy(copy, value, length);
+                copy[length] = 0;
+                strip->items[strip->count].node = node;
+                strip->items[strip->count].value = copy;
+                strip->items[strip->count].length = length;
+                ++strip->count;
+                lxb_dom_element_remove_attribute(element, (const lxb_char_t *)"data-xbw-node", 13);
+            }
+        }
+    }
+    for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+        dom_strip_serials(child, strip);
+}
+static void dom_restore_serials(struct dom_serial_strip *strip)
+{
+    for (size_t i = 0; i < strip->count; ++i)
+        lxb_dom_element_set_attribute(lxb_dom_interface_element(strip->items[i].node),
+            (const lxb_char_t *)"data-xbw-node", 13,
+            (const lxb_char_t *)strip->items[i].value, strip->items[i].length);
+    for (size_t i = 0; i < strip->count; ++i)
+        free(strip->items[i].value);
+    free(strip->items);
+}
+
 static JSValue dom_inner_html(JSContext *ctx, struct script_run *run, lxb_dom_node_t *node,
                               int argc, JSValueConst *argv)
 {
@@ -314,7 +359,14 @@ static JSValue dom_inner_html(JSContext *ctx, struct script_run *run, lxb_dom_no
         if (!out)
             return JS_ThrowOutOfMemory(ctx);
         out->size = 0;
+        struct dom_serial_strip strip = {0};
+        strip.capacity = 1024;
+        strip.items = malloc(strip.capacity * sizeof(*strip.items));
+        if (strip.items)
+            dom_strip_serials(node, &strip);
         const lxb_status_t status = lxb_html_serialize_deep_cb(node, append_dom_html, out);
+        if (strip.items)
+            dom_restore_serials(&strip);
         JSValue result = status == LXB_STATUS_OK ? JS_NewStringLen(ctx, out->text, out->size) :
             JS_ThrowRangeError(ctx, "DOM serialization budget exceeded");
         free(out);
@@ -350,7 +402,7 @@ static JSValue dom_inner_html(JSContext *ctx, struct script_run *run, lxb_dom_no
 enum tree_operation { TREE_FIND, TREE_ELEMENT, TREE_TEXT, TREE_PARENT, TREE_CHILDREN,
                       TREE_INSERT, TREE_REMOVE, TREE_TAG, TREE_QUERY, TREE_ROOT, TREE_HTML, TREE_CLONE, TREE_MATCH,
                       TREE_WRITE, TREE_LOCATION, TREE_DIALOG, TREE_FRAGMENT, TREE_ADJACENT,
-                      TREE_FORM_ELEMENTS, TREE_SUBMIT, TREE_RESET, TREE_CHECKED };
+                      TREE_FORM_ELEMENTS, TREE_SUBMIT, TREE_RESET, TREE_CHECKED, TREE_RECT };
 
 static lxb_dom_node_t *dom_next_in(lxb_dom_node_t *node, lxb_dom_node_t *root)
 {
@@ -680,6 +732,38 @@ static JSValue dom_tree(JSContext *ctx, JSValueConst self, int argc, JSValueCons
             return JS_ThrowOutOfMemory(ctx);
         run->changed = true;
         return JS_UNDEFINED;
+    }
+    if (op == TREE_RECT) {
+        if (node->type != LXB_DOM_NODE_TYPE_ELEMENT)
+            return JS_NULL;
+        size_t serial_length = 0;
+        const lxb_char_t *serial = lxb_dom_element_get_attribute(lxb_dom_interface_element(node),
+            (const lxb_char_t *)"data-xbw-node", 13, &serial_length);
+        if (!serial || !serial_length || serial_length >= 12)
+            return JS_NULL;
+        char serial_key[12];
+        memcpy(serial_key, serial, serial_length);
+        serial_key[serial_length] = 0;
+        for (unsigned i = 0; i < script_rect_count; ++i) {
+            if (strcmp(script_rects[i].serial, serial_key) != 0)
+                continue;
+            JSValue rect = JS_NewArray(ctx);
+            if (JS_IsException(rect))
+                return rect;
+            const double values[4] = {
+                (double)script_rects[i].x, (double)(script_rects[i].y - script_rect_scroll),
+                (double)script_rects[i].w, (double)script_rects[i].h
+            };
+            for (uint32_t k = 0; k < 4; ++k) {
+                JSValue number = JS_NewFloat64(ctx, values[k]);
+                if (JS_IsException(number) || JS_SetPropertyUint32(ctx, rect, k, number) < 0) {
+                    JS_FreeValue(ctx, rect);
+                    return JS_EXCEPTION;
+                }
+            }
+            return rect;
+        }
+        return JS_NULL;
     }
     if (op == TREE_PARENT)
         return dom_wrap(ctx, run, node->parent && node->parent->type != LXB_DOM_NODE_TYPE_DOCUMENT ?

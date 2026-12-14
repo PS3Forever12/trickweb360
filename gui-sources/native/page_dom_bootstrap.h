@@ -4,6 +4,39 @@
 
 #define PAGE_DOM_BOOTSTRAP \
     "const wrappers=new Map(), listeners=new WeakMap(), eventState=new WeakMap();\n" \
+    "const domStats=new Map();\n" \
+    "let domDepth=0;\n" \
+    "function domUse(name){domStats.set(name,(domStats.get(name)||0)+1);}\n" \
+    "function domHit(name,fn,self,args){\n" \
+    "if(domDepth===0)domUse(name);domDepth++;\n" \
+    "try{return fn.apply(self,args);}finally{domDepth--;}\n" \
+    "}\n" \
+    "function countObject(obj,prefix){\n" \
+    "for(const key of Object.keys(obj)){\n" \
+    "const d=Object.getOwnPropertyDescriptor(obj,key);if(!d)continue;\n" \
+    "const name=prefix?prefix+'.'+key:key;\n" \
+    "if(typeof d.value==='function'){\n" \
+    "const fn=d.value;\n" \
+    "d.value=function(...args){return domHit(name,fn,this,args);};\n" \
+    "Object.defineProperty(obj,key,d);\n" \
+    "}else if(d.get||d.set){\n" \
+    "const g=d.get,s=d.set;\n" \
+    "if(g)d.get=function(){return domHit(name,g,this,[]);};\n" \
+    "if(s)d.set=function(v){return domHit(name,s,this,[v]);};\n" \
+    "Object.defineProperty(obj,key,d);\n" \
+    "}\n" \
+    "}\n" \
+    "return obj;\n" \
+    "}\n" \
+    "function countProps(obj,names){\n" \
+    "for(const key of names){\n" \
+    "const d=Object.getOwnPropertyDescriptor(obj,key);if(!d)continue;\n" \
+    "if(d.get){const g=d.get;d.get=function(){return domHit(key,g,this,[]);};}\n" \
+    "if(d.set){const s=d.set;d.set=function(v){return domHit(key,s,this,[v]);};}\n" \
+    "Object.defineProperty(obj,key,d);\n" \
+    "}\n" \
+    "return obj;\n" \
+    "}\n" \
     "const records=new Map();\n" \
     "let notifyPending=false;\n" \
     "const eventClock=Date.now();\n" \
@@ -308,7 +341,7 @@
     "if(addedNodes.length)mutation('childList',obj,{addedNodes,previousSibling:addedNodes[0].previousSibling,nextSibling:addedNodes.at(-1).nextSibling});\n" \
     "return child;\n" \
     "}\n" \
-    "Object.assign(obj,eventMethods,{\n" \
+    "const elementMethods={\n" \
     "appendChild(child){return insert(child,null);},\n" \
     "insertBefore(child,before){return insert(child,before??null);},\n" \
     "removeChild(child){\n" \
@@ -332,8 +365,14 @@
     "remove(){obj.parentNode?.removeChild(obj);},\n" \
     "contains(child){for(let n=child;keys.has(n);n=n.parentNode)if(n===obj)return true;return false;},\n" \
     "querySelectorAll(selector){return (tree(8,key,String(selector))??[]).map(wrap);},\n" \
-    "querySelector(selector){return wrap(tree(8,key,String(selector),true)[0]);}\n" \
-    "});\n" \
+    "querySelector(selector){return wrap(tree(8,key,String(selector),true)[0]);},\n" \
+    "getBoundingClientRect(){\n" \
+    "const r=tree(22,key);const x=r?r[0]:0,y=r?r[1]:0,w=r?r[2]:0,h=r?r[3]:0;\n" \
+    "return {x,y,width:w,height:h,top:y,left:x,right:x+w,bottom:y+h,\n" \
+    "toJSON(){return {x,y,width:w,height:h,top:y,left:x,right:x+w,bottom:y+h};}};\n" \
+    "}\n" \
+    "};\n" \
+    "countObject(elementMethods);Object.assign(obj,eventMethods,elementMethods);\n" \
     "if(tag==='FORM')Object.defineProperties(obj,{\n" \
     "elements:{get:()=>{\n" \
     "const list=tree(18,key).map(wrap);\n" \
@@ -352,13 +391,15 @@
     "childNodes:{get:childList},children:{get:()=>childList().filter(n=>n.nodeType===1)},\n" \
     "innerText:{get:()=>obj.textContent,set:value=>{obj.textContent=value;}},\n" \
     "dataset:{value:new Proxy(Object.create(null),{\n" \
-    "get(_,key){return typeof key==='string'?obj.getAttribute('data-'+key.replace(/[A-Z]/g,c=>'-'+c.toLowerCase()))??undefined:undefined;},\n" \
-    "set(_,key,value){if(typeof key!=='string'||/-[a-z]/.test(key))return false;\n" \
+    "get(_,key){if(typeof key!=='string')return undefined;domUse('dataset.get');\n" \
+    "return obj.getAttribute('data-'+key.replace(/[A-Z]/g,c=>'-'+c.toLowerCase()))??undefined;},\n" \
+    "set(_,key,value){if(typeof key!=='string'||/-[a-z]/.test(key))return false;domUse('dataset.set');\n" \
     "obj.setAttribute('data-'+key.replace(/[A-Z]/g,c=>'-'+c.toLowerCase()),value);return true;},\n" \
-    "deleteProperty(_,key){if(typeof key!=='string')return false;\n" \
+    "deleteProperty(_,key){if(typeof key!=='string')return false;domUse('dataset.delete');\n" \
     "obj.removeAttribute('data-'+key.replace(/[A-Z]/g,c=>'-'+c.toLowerCase()));return true;}\n" \
     "})},\n" \
-    "innerHTML:{get:()=>tree(10,key),set:value=>{\n" \
+    "innerHTML:{get:()=>{domUse('innerHTML');return tree(10,key);},set:value=>{\n" \
+    "domUse('innerHTML');\n" \
     "const watched=records.size>0, removedNodes=watched?childList():[];\n" \
     "tree(10,key,String(value ?? ''));\n" \
     "if(watched)mutation('childList',obj,{removedNodes,addedNodes:childList()});}},\n" \
@@ -376,7 +417,7 @@
     "function initializeDocument(){\n" \
     "globalThis.Event=Event;globalThis.CustomEvent=CustomEvent;globalThis.EventTarget=EventTarget;\n" \
     "globalThis.MutationObserver=MutationObserver;\n" \
-    "globalThis.document=installHandlers({\n" \
+    "const documentMethods={\n" \
     "...eventMethods,\n" \
     "getElementById:id=>node(id,false),\n" \
     "querySelectorAll:selector=>tree(8,null,String(selector)).map(wrap),\n" \
@@ -403,7 +444,8 @@
     "Object.defineProperties(list,{item:{value:i=>list[i]??null},namedItem:{value:namedItem}});\n" \
     "return new Proxy(list,{get:(target,name)=>name in target?target[name]:typeof name==='string'?namedItem(name)??undefined:undefined});\n" \
     "}\n" \
-    "});\n" \
+    "};\n" \
+    "countObject(documentMethods);globalThis.document=installHandlers(documentMethods);\n" \
     "Object.assign(globalThis,eventMethods);installHandlers(globalThis);installBrowserGlobals();\n" \
     "}\n" \
     "function nativeEvent(path,formChange,submitter,invalid){\n" \
@@ -420,6 +462,7 @@
     "if(!dispatch(targets,event,true))canceled=true;\n" \
     "}\n" \
     "return canceled;\n" \
-    "}\n"
+    "}\n" \
+    "nativeEvent.domStats=()=>Array.from(domStats);\n"
 
 #endif

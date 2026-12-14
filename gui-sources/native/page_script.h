@@ -17,6 +17,10 @@ bool browser_script_click(struct script_run *run, const char *id, bool *canceled
 bool browser_script_timer_due(const struct script_run *run);
 /* A3: сколько раз watchdog прерывал скрипты за время работы браузера. */
 unsigned browser_script_watchdogs(void);
+/* A4: прямоугольники последнего layout (data-xbw-node -> border-box в CSS px
+ * документа) для element.getBoundingClientRect. scroll_y — прокрутка окна. */
+void browser_script_rects_begin(float scroll_y);
+void browser_script_rect_add(const char *serial, float x, float y, float w, float h);
 bool browser_script_tick(struct script_run *run);
 void browser_script_close(struct script_run *run);
 #endif

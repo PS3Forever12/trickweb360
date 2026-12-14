@@ -56,6 +56,12 @@ void browser_layout_image_stats(const struct browser_layout *layout,
 typedef void (*browser_layout_logger)(const char *format, ...);
 void browser_layout_set_logger(browser_layout_logger logger);
 
+/* A4: геометрия для JS getBoundingClientRect. Обходит дерево раскладки и для
+ * элементов с атрибутом data-xbw-node отдаёт border-box в CSS-пикселях
+ * документа (начало координат — левый верхний угол страницы). */
+typedef void (*browser_rect_emit)(void *user, const char *serial, float x, float y, float w, float h);
+unsigned browser_layout_export_rects(const struct browser_layout *layout, browser_rect_emit emit, void *user);
+
 /* Масштаб страницы: 100 = один CSS-пиксель на пиксель поверхности.
  * Влияет на все последующие browser_layout_open*. */
 void browser_layout_set_zoom_percent(unsigned percent);

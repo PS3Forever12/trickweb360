@@ -159,6 +159,37 @@ static uint64_t now_ms(void)
     return (uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000;
 }
 
+/* A4: геометрия последнего layout для getBoundingClientRect. */
+struct script_rect {
+    char serial[12];
+    float x, y, w, h;
+};
+enum { SCRIPT_RECT_CAPACITY = 8192 };
+static struct script_rect script_rects[SCRIPT_RECT_CAPACITY];
+static unsigned script_rect_count;
+static float script_rect_scroll;
+
+void browser_script_rects_begin(float scroll_y)
+{
+    script_rect_count = 0;
+    script_rect_scroll = scroll_y;
+}
+
+void browser_script_rect_add(const char *serial, float x, float y, float w, float h)
+{
+    if (!serial || !*serial || script_rect_count >= SCRIPT_RECT_CAPACITY)
+        return;
+    const size_t length = strlen(serial);
+    if (length >= sizeof(script_rects[0].serial))
+        return;
+    struct script_rect *rect = &script_rects[script_rect_count++];
+    memcpy(rect->serial, serial, length + 1);
+    rect->x = x;
+    rect->y = y;
+    rect->w = w;
+    rect->h = h;
+}
+
 /* A3: всего срабатываний watchdog на скриптах (для повтора layout без JS). */
 static unsigned script_watchdog_events;
 unsigned browser_script_watchdogs(void)
@@ -450,6 +481,57 @@ static void free_exception(JSContext *ctx)
 {
     JSValue error = JS_GetException(ctx);
     JS_FreeValue(ctx, error);
+}
+
+/* A4: счётчики вызовов DOM API из JS-шима (js: dom call=<name> count=<N>). */
+static void dom_log_stats(JSContext *ctx, struct script_run *run)
+{
+    if (!ctx || !run || !JS_IsFunction(ctx, run->dispatch))
+        return;
+    JSValue stats = JS_GetPropertyStr(ctx, run->dispatch, "domStats");
+    if (JS_IsException(stats)) {
+        free_exception(ctx);
+        return;
+    }
+    if (!JS_IsFunction(ctx, stats)) {
+        JS_FreeValue(ctx, stats);
+        return;
+    }
+    JSValue list = JS_Call(ctx, stats, run->dispatch, 0, NULL);
+    JS_FreeValue(ctx, stats);
+    if (JS_IsException(list)) {
+        free_exception(ctx);
+        return;
+    }
+    JSValue length_value = JS_GetPropertyStr(ctx, list, "length");
+    uint32_t length = 0;
+    if (!JS_IsException(length_value))
+        JS_ToUint32(ctx, &length, length_value);
+    JS_FreeValue(ctx, length_value);
+    for (uint32_t i = 0; i < length && i < 64; ++i) {
+        JSValue pair = JS_GetPropertyUint32(ctx, list, i);
+        if (JS_IsException(pair)) {
+            free_exception(ctx);
+            break;
+        }
+        JSValue name_value = JS_GetPropertyUint32(ctx, pair, 0);
+        JSValue count_value = JS_GetPropertyUint32(ctx, pair, 1);
+        const char *name = JS_ToCString(ctx, name_value);
+        uint32_t count = 0;
+        JS_ToUint32(ctx, &count, count_value);
+        if (name) {
+#ifdef __XSDK__
+            xsdk_log_write("js: dom call=%s count=%u", name, count);
+#else
+            printf("js: dom call=%s count=%u\n", name, count);
+#endif
+            JS_FreeCString(ctx, name);
+        }
+        JS_FreeValue(ctx, name_value);
+        JS_FreeValue(ctx, count_value);
+        JS_FreeValue(ctx, pair);
+    }
+    JS_FreeValue(ctx, list);
 }
 
 static JSValue schedule_timer(JSContext *ctx, JSValueConst self, int argc,
@@ -816,7 +898,7 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
         "  const normalize=name=>name.startsWith('--')?name:name.toLowerCase();"
         "  function elementWrapper(key){"
         "    const selector=false;"
-        "    const style={get cssText(){return getStyle(key,selector);},"
+        "    const style=countObject({get cssText(){return getStyle(key,selector);},"
         "      set cssText(value){write('style',value);},"
         "      getPropertyValue(name){name=normalize(String(name));let best;"
         "        for(const entry of declarations(this.cssText))"
@@ -833,7 +915,7 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
         "        if(parsed.length!==1||parsed[0][2]||parsed[0][1]!==value.trim())return;"
         "        const rest=declarations(this.cssText).filter(d=>normalize(d[0])!==name);"
         "        rest.push([name,value,!!priority]);"
-        "        this.cssText=rest.map(d=>d[0]+':'+d[1]+(d[2]?' !important':'')+';').join('');}};"
+        "        this.cssText=rest.map(d=>d[0]+':'+d[1]+(d[2]?' !important':'')+';').join('');}},'style');"
         "    const read=name=>getAttr(key,selector,String(name));"
         "    const write=(name,value)=>{name=String(name).toLowerCase();value=String(value);"
         "      const oldValue=records.size?read(name):null;setAttr(key,selector,name,value);"
@@ -843,18 +925,18 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
         "    const tokens=()=>[...new Set((read('class')||'').split(/[\\t\\n\\f\\r ]+/).filter(Boolean))];"
         "    const token=value=>{value=String(value);if(!value||/[\\t\\n\\f\\r ]/.test(value))"
         "      throw new TypeError('Invalid class token');return value;};"
-        "    const classList={contains(value){return tokens().includes(token(value));},"
+        "    const classList=countObject({contains(value){return tokens().includes(token(value));},"
         "      add(...values){const adding=values.map(token);write('class',[...new Set([...tokens(),...adding])].join(' '));},"
         "      remove(...values){const removing=values.map(token);write('class',tokens().filter(v=>!removing.includes(v)).join(' '));},"
         "      toggle(value,force){value=token(value);const present=this.contains(value);"
         "        const next=arguments.length>1?!!force:!present;"
-        "        if(next!==present){if(next)this.add(value);else this.remove(value);}return next;}};"
+        "        if(next!==present){if(next)this.add(value);else this.remove(value);}return next;}},'classList');"
         "    const cssName=name=>name==='cssFloat'?'float':name.replace(/[A-Z]/g,c=>'-'+c.toLowerCase());"
         "    const inlineStyle=new Proxy(style,{"
         "      get(target,key){return typeof key!=='string'||key in target?Reflect.get(target,key):target.getPropertyValue(cssName(key));},"
         "      set(target,key,value){if(typeof key!=='string'||key in target)return Reflect.set(target,key,value);"
         "        target.setProperty(cssName(key),value?? '');return true;}});"
-        "    return {get checked(){return read('checked')!=null;},set checked(v){tree(21,key,!!v);},get value(){return value(key,selector);},set value(v){setValue(key,selector,String(v));},get style(){return inlineStyle;},get classList(){return classList;},"
+        "    return countObject({get checked(){return read('checked')!=null;},set checked(v){tree(21,key,!!v);},get value(){return value(key,selector);},set value(v){setValue(key,selector,String(v));},get style(){return inlineStyle;},get classList(){return classList;},"
         "      checkValidity(){return validate(key,selector,false);},reportValidity(){return validate(key,selector,true);},"
         "      getAttribute:read,setAttribute:write,removeAttribute:remove,hasAttribute:name=>read(name)!=null,"
         "      get textContent(){return text(key,selector);},"
@@ -868,7 +950,7 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
         "      get className(){return getClass(key,selector);},"
         "      set className(value){write('class',value);},"
         "      get hidden(){return hidden(key,selector);},"
-        "      set hidden(value){if(value)write('hidden','');else remove('hidden');}};"
+        "      set hidden(value){if(value)write('hidden','');else remove('hidden');}},'');"
         "  }"
         "  globalThis.window=globalThis;"
         "  for(const name of ['setTimeout','setInterval']){"
@@ -959,6 +1041,7 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
         return run;
     }
     JS_FreeValue(ctx, ready);
+    dom_log_stats(ctx, run);
     script_fetch_close(run->fetch);
     clear_all_timers(run);
     JS_FreeContext(ctx);
@@ -1250,6 +1333,7 @@ void browser_script_close(struct script_run *run)
     if (!run)
         return;
     JS_UpdateStackTop(run->runtime);
+    dom_log_stats(run->context, run);
     script_fetch_close(run->fetch);
     clear_all_timers(run);
     JS_FreeValue(run->context, run->dispatch);

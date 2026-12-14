@@ -326,6 +326,14 @@ static void log_jsself_tally(const char *markup, size_t length)
         xsdk_log_write("jsself: total=%ld passed=%ld failed=%ld", total, passed, total - passed);
 }
 
+#ifdef XB360_LEXBOR
+static void layout_rect_emit(void *user, const char *serial, float x, float y, float w, float h)
+{
+    (void)user;
+    browser_script_rect_add(serial, x, y, w, h);
+}
+#endif
+
 static bool snapshot_layout(struct navigation *nav, const char *address, bool external)
 {
     size_t length = 0;
@@ -357,6 +365,11 @@ static bool snapshot_layout(struct navigation *nav, const char *address, bool ex
     nav->layout = layout;
     nav->image = image;
     pthread_mutex_unlock(&image_mutex);
+#ifdef XB360_LEXBOR
+    /* A4: геометрия для element.getBoundingClientRect. */
+    browser_script_rects_begin((float)browser_layout_scroll_position(layout));
+    browser_layout_export_rects(layout, layout_rect_emit, NULL);
+#endif
     return true;
 }
 #endif

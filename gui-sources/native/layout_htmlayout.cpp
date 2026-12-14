@@ -3336,6 +3336,62 @@ extern "C" int browser_layout_scroll_position(const struct browser_layout *layou
     return e ? e->scroll : 0;
 }
 
+extern "C" unsigned browser_layout_export_rects(const struct browser_layout *layout,
+                                                browser_rect_emit emit, void *user)
+{
+    const engine *e = reinterpret_cast<const engine *>(layout);
+    if (!e || !e->doc || !emit)
+        return 0;
+    unsigned count = 0;
+    struct walker {
+        const engine *e;
+        browser_rect_emit emit;
+        void *user;
+        unsigned *count;
+        void visit(hl_node *n, float pox, float poy) const
+        {
+            if (!n)
+                return;
+            hl_box box;
+            if (!hl_node_get_box(n, &box))
+                return;
+            const float abs_x = pox + box.content_rect.x;
+            const float abs_y = poy + box.content_rect.y;
+            if (!hl_node_is_text(n)) {
+                const auto *ref = static_cast<const node_ref *>(hl_node_get_userdata(n));
+                if (ref && ref->dom && ref->dom->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+                    size_t serial_length = 0;
+                    const lxb_char_t *serial = lxb_dom_element_get_attribute(
+                        lxb_dom_interface_element(ref->dom), (const lxb_char_t *)"data-xbw-node", 13,
+                        &serial_length);
+                    if (serial && serial_length && serial_length < 12) {
+                        char key[12];
+                        memcpy(key, serial, serial_length);
+                        key[serial_length] = 0;
+                        const hl_edges &pad = box.padding;
+                        const hl_edges &border = box.border;
+                        const float x = abs_x - pad.left - border.left;
+                        const float y = abs_y - pad.top - border.top;
+                        const float w = box.content_rect.width + pad.left + pad.right +
+                                        border.left + border.right;
+                        const float h = box.content_rect.height + pad.top + pad.bottom +
+                                        border.top + border.bottom;
+                        emit(user, key, x, y, w > 0.0f ? w : 0.0f, h > 0.0f ? h : 0.0f);
+                        ++*count;
+                    }
+                }
+            }
+            const size_t children = hl_node_child_count(n);
+            for (size_t i = 0; i < children; ++i)
+                visit(hl_node_child_at(n, i), abs_x, abs_y);
+        }
+    };
+    walker w{e, emit, user, &count};
+    w.visit(hl_document_get_root(e->doc), 0.0f, 0.0f);
+    (void)w.e;
+    return count;
+}
+
 extern "C" lxb_dom_node_t *browser_layout_form_node(struct browser_layout *layout, unsigned x, unsigned y)
 {
     auto *e = reinterpret_cast<engine *>(layout);
