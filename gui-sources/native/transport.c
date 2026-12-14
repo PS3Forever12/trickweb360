@@ -152,6 +152,7 @@ struct response_body {
     bool allow_video_file;
     const char *failure;
     atomic_size_t *downloaded;
+    size_t received;          /* сколько уже пришло: повторяем только при нуле */
 };
 
 /* ------------------------------------------------------------------------- */
@@ -428,6 +429,7 @@ static size_t append_body(char *data, size_t size, size_t count, void *context)
     if (!size || !count || count > SIZE_MAX / size)
         return 0;
     size_t bytes = size * count;
+    response->received += bytes;
 #ifdef XB360_VIDEO
     if (!page->video_file && response->allow_video_file && bytes > response->limit - page->size &&
         page->size >= 8 && !memcmp(page->body + 4, "ftyp", 4)) {
@@ -882,16 +884,37 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
         if (status != CURLE_OK)
             goto finish;
     }
-    status = curl_easy_perform(curl);
-    /* Один повтор: на части путей TLS 1.3 до сервера не доходит (TCP есть, TLS
-     * висит), а 1.2 проходит. Это же лечит разовые обрывы рукопожатия. */
-    if (status != CURLE_OK && !strncasecmp(url, "https://", 8) &&
-        (status == CURLE_OPERATION_TIMEDOUT || status == CURLE_SSL_CONNECT_ERROR ||
-         status == CURLE_RECV_ERROR)) {
-        timing_note("transport: retry kind=%d first=%d tls12=1", (int)kind, (int)status);
-        (void)curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
-        (void)curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
+    /* Повторы с бэкоффом. Повторяем только идемпотентные запросы и только если
+     * от сервера ещё не пришло ни байта: частичное тело докачивать нельзя,
+     * а буфер уже смешан с прошлой попыткой. Вторая попытка идёт с TLS 1.2 —
+     * на части путей 1.3 не проходит (см. E.21). */
+    const bool idempotent = !request || request->method == WEB_REQUEST_GET;
+    for (int attempt = 1;; ++attempt) {
+        response.received = 0;
         status = curl_easy_perform(curl);
+        if (status == CURLE_OK)
+            break;
+        const bool retryable = status == CURLE_OPERATION_TIMEDOUT || status == CURLE_COULDNT_CONNECT ||
+                               status == CURLE_RECV_ERROR || status == CURLE_SEND_ERROR ||
+                               status == CURLE_GOT_NOTHING || status == CURLE_SSL_CONNECT_ERROR ||
+                               status == CURLE_PARTIAL_FILE;
+        if (!idempotent || !retryable || attempt >= 3 || response.received != 0)
+            break;
+        const long delay_ms = attempt == 1 ? 200L : 600L;
+        if (remaining_ms > 0 && remaining_ms < delay_ms + 1000)
+            break;
+        timing_note("transport: retry kind=%d attempt=%d delay=%ldms curl=%d tls12=%d",
+                    (int)kind, attempt, delay_ms, (int)status, attempt == 1 ? 1 : 0);
+        const struct timespec pause = {.tv_sec = delay_ms / 1000,
+                                       .tv_nsec = (delay_ms % 1000) * 1000000L};
+        nanosleep(&pause, NULL);
+        if (attempt == 1)
+            (void)curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+        (void)curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
+        if (remaining_ms > 0) {
+            remaining_ms -= delay_ms;
+            (void)curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms);
+        }
     }
     if (status == CURLE_OK && cross_origin) {
         const bool include = request->credentials == WEB_CREDENTIALS_INCLUDE;
