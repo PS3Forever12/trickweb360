@@ -2202,7 +2202,27 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
         }
     }
 
+    /* Автовыход для приёмки по сети: game:/exit.txt = через сколько секунд
+     * после первой завершённой загрузки страницы закрыть браузер (штатный
+     * выход, как Back на домашнем экране — transport_stop успевает записать
+     * cookie-jar). Без файла поведение прежнее. */
+    unsigned auto_exit_seconds = 0;
+    {
+        FILE *exit_file = fopen("game:/exit.txt", "rb");
+        if (exit_file) {
+            char digits[8] = {0};
+            if (fgets(digits, sizeof(digits), exit_file))
+                auto_exit_seconds = (unsigned)strtoul(digits, NULL, 10);
+            fclose(exit_file);
+        }
+    }
+    uint64_t auto_exit_at = 0;
+
     for (;;) {
+        if (auto_exit_at && monotonic_ms() >= auto_exit_at) {
+            xsdk_log_write("exit: auto timer %u s elapsed", auto_exit_seconds);
+            break;
+        }
         if (working && atomic_load(&nav->done)) {
             pthread_join(worker, NULL);
             if (atomic_load(&nav->cancel)) {
@@ -2227,6 +2247,8 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             if (nav->requested && pending != PREVIOUS && pending != FORWARD)
                 remember_address(&tab->history, nav->url);
             working = false;
+            if (auto_exit_seconds && !auto_exit_at)
+                auto_exit_at = monotonic_ms() + (uint64_t)auto_exit_seconds * 1000u;
 #ifdef XB360_LAYOUT_HTMLAYOUT
             if (nav->live_edit_control[0]) {
                 editing_control = browser_layout_find_form_node(nav->layout, nav->live_edit_control);
