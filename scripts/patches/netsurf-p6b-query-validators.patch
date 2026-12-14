@@ -1,0 +1,39 @@
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -2573,28 +2573,18 @@
+ 			   size_t len)
+ {
+ 	if (object->fetch.state != LLCACHE_FETCH_DATA) {
+-		/**
+-		 * \note
+-		 * On entry into this state, check if we need to
+-		 * invalidate the cache control data. We are guaranteed
+-		 * to have received all response headers.
+-		 *
+-		 * There are two cases in which we want to suppress
+-		 * cacheing of an object:
+-		 *
+-		 * 1) The HTTP response code is not 200 or 203
+-		 * 2) The request URI had a query string and the
+-		 *    response headers did not provide an explicit
+-		 *    object expiration time.
++		/*
++		 * A query URL without explicit freshness still requires
++		 * validation, but can use ETag or Last-Modified for it.
+ 		 */
+ 		long http_code = fetch_http_code(object->fetch.fetch);
+ 
+-		if ((http_code != 200 && http_code != 203) ||
+-		    (nsurl_has_component(object->url, NSURL_QUERY) &&
+-		     (object->cache.max_age == INVALID_AGE &&
+-		      object->cache.expires == 0))) {
+-			/* Invalidate cache control data */
++		if (http_code != 200 && http_code != 203) {
+ 			llcache_invalidate_cache_control_data(object);
++		} else if (nsurl_has_component(object->url, NSURL_QUERY) &&
++			   object->cache.max_age == INVALID_AGE &&
++			   object->cache.expires == 0) {
++			object->cache.max_age = 0;
+ 		}
+ 
+ 		/* Release candidate, if any */

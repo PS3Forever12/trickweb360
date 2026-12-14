@@ -1,0 +1,218 @@
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -298,24 +298,12 @@
+ 		return ret;
+ 	}
+ 
+-	ret = fetch_file_register();
+-	if (ret != NSERROR_OK) {
+-		return ret;
+-	}
+-
+ 	ret = fetch_resource_register();
+ 	if (ret != NSERROR_OK) {
+ 		return ret;
+ 	}
+ 
+-	ret = fetch_about_register();
+-	if (ret != NSERROR_OK) {
+-		return ret;
+-	}
+-
+-	ret = fetch_javascript_register();
+-
+-	return ret;
++	return NSERROR_OK;
+ }
+ 
+ /* exported interface documented in content/fetchers.h */
+--- a/desktop/gui_factory.c
++++ b/desktop/gui_factory.c
+@@ -727,13 +727,6 @@
+ 	return NSERROR_NOT_IMPLEMENTED;
+ }
+ 
+-static void
+-gui_default_pdf_password(char **owner_pass, char **user_pass, char *path)
+-{
+-	*owner_pass = NULL;
+-	save_pdf(path);
+-}
+-
+ static nserror
+ gui_default_present_cookies(const char *search_term)
+ {
+@@ -763,9 +756,6 @@
+ 	if (gmt->login == NULL) {
+ 		gmt->login = gui_default_401login_open;
+ 	}
+-	if (gmt->pdf_password == NULL) {
+-		gmt->pdf_password = gui_default_pdf_password;
+-	}
+ 	if (gmt->present_cookies == NULL) {
+ 		gmt->present_cookies = gui_default_present_cookies;
+ 	}
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -860,8 +860,6 @@
+ 			urldb_set_url_content_type(url,
+ 						   content_get_type(bw->current_content));
+ 
+-			/* This is safe as we've just added the URL */
+-			global_history_add(urldb_get_url(url));
+ 		}
+ 		/**
+ 		 * \todo Urldb / Thumbnails / Local history brokenness
+@@ -958,7 +956,6 @@
+ 
+ 	if (!bw->internal_nav) {
+ 		browser_window_history_update(bw, bw->current_content);
+-		hotlist_update_url(hlcache_handle_get_url(bw->current_content));
+ 	}
+ 
+ 	if (bw->refresh_interval != -1) {
+--- a/content/urldb.c
++++ b/content/urldb.c
+@@ -2324,7 +2324,6 @@
+ 			else
+ 				p->cookies = d->next;
+ 
+-			cookie_manager_remove((struct cookie_data *)d);
+ 
+ 			urldb_free_cookie(d);
+ 			urldb_free_cookie(c);
+@@ -2341,10 +2340,8 @@
+ 			else
+ 				p->cookies = c;
+ 
+-			cookie_manager_remove((struct cookie_data *)d);
+ 			urldb_free_cookie(d);
+ 
+-			cookie_manager_add((struct cookie_data *)c);
+ 		}
+ 	} else {
+ 		c->prev = p->cookies_end;
+@@ -2355,7 +2352,6 @@
+ 			p->cookies = c;
+ 		p->cookies_end = c;
+ 
+-		cookie_manager_add((struct cookie_data *)c);
+ 	}
+ 
+ 	return true;
+@@ -4267,7 +4263,6 @@
+ 
+ 				c->last_used = now;
+ 
+-				cookie_manager_add((struct cookie_data *)c);
+ 			}
+ 		}
+ 	}
+@@ -4303,7 +4298,6 @@
+ 
+ 				c->last_used = now;
+ 
+-				cookie_manager_add((struct cookie_data *)c);
+ 			}
+ 		}
+ 
+@@ -4347,7 +4341,6 @@
+ 
+ 			c->last_used = now;
+ 
+-			cookie_manager_add((struct cookie_data *)c);
+ 		}
+ 
+ 	}
+@@ -4381,7 +4374,6 @@
+ 
+ 			c->last_used = now;
+ 
+-			cookie_manager_add((struct cookie_data *)c);
+ 		}
+ 	}
+ #undef GROW_MATCHED_COOKIES
+--- a/utils/file.c
++++ b/utils/file.c
+@@ -315,81 +315,3 @@
+ 	return guit->file->mkdir_all(fname);
+ }
+ 
+-/* exported interface documented in utils/file.h */
+-nserror
+-netsurf_recursive_rm(const char *path)
+-{
+-	DIR *parent;
+-	struct dirent *entry;
+-	nserror ret = NSERROR_OK;
+-	struct stat ent_stat; /* stat result of leaf entry */
+-
+-	parent = opendir(path);
+-	if (parent == NULL) {
+-		switch (errno) {
+-		case ENOENT:
+-			return NSERROR_NOT_FOUND;
+-		default:
+-			return NSERROR_UNKNOWN;
+-		}
+-	}
+-
+-	while ((entry = readdir(parent))) {
+-		char *leafpath = NULL;
+-
+-		if (strcmp(entry->d_name, ".") == 0 ||
+-		    strcmp(entry->d_name, "..") == 0)
+-			continue;
+-
+-		ret = netsurf_mkpath(&leafpath, NULL, 2, path, entry->d_name);
+-		if (ret != NSERROR_OK)
+-			goto out;
+-
+-#if (defined(HAVE_DIRFD) && defined(HAVE_FSTATAT))
+-		if (fstatat(dirfd(parent), entry->d_name, &ent_stat,
+-				AT_SYMLINK_NOFOLLOW) != 0) {
+-#else
+-		if (stat(leafpath, &ent_stat) != 0) {
+-#endif
+-			free(leafpath);
+-			goto out_via_errno;
+-		}
+-		if (S_ISDIR(ent_stat.st_mode)) {
+-			ret = netsurf_recursive_rm(leafpath);
+-			if (ret != NSERROR_OK) {
+-				free(leafpath);
+-				goto out;
+-			}
+-		} else {
+-#if (defined(HAVE_DIRFD) && defined(HAVE_UNLINKAT))
+-			if (unlinkat(dirfd(parent), entry->d_name, 0) != 0) {
+-#else
+-			if (unlink(leafpath) != 0) {
+-#endif
+-				free(leafpath);
+-				goto out_via_errno;
+-			}
+-		}
+-
+-		free(leafpath);
+-	}
+-
+-	if (rmdir(path) != 0) {
+-		goto out_via_errno;
+-	}
+-
+-	goto out;
+-
+-out_via_errno:
+-	switch (errno) {
+-	case ENOENT:
+-		ret = NSERROR_NOT_FOUND;
+-		break;
+-	default:
+-		ret = NSERROR_UNKNOWN;
+-	}
+-out:
+-	closedir(parent);
+-
+-	return ret;
+-}

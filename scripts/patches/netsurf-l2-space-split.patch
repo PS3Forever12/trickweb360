@@ -1,0 +1,20 @@
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -3212,0 +3213,8 @@
++
++			/* The frontend returns the byte after a separator.
++			 * Keep NetSurf's collapsible ASCII space accounting:
++			 * layout_text_box_split consumes the space itself. */
++			if (split > 1 && split_box->text[split - 1] == ' ') {
++				--split;
++				font_func->width(&fstyle, split_box->text, split, &w);
++			}
+@@ -3233 +3241 @@
+-		if ((split == 0 || x1 - x0 <= x + space_before + w) &&
++		if ((split == 0 || x1 - x0 < x + space_before + w) &&
+@@ -3252 +3260 @@
+-		} else if ((split == 0 || x1 - x0 <= x + space_before + w) &&
++		} else if ((split == 0 || x1 - x0 < x + space_before + w) &&
+@@ -3283 +3291 @@
+-		} else if (split == 0 || x1 - x0 <= x + space_before + w) {
++		} else if (split == 0 || x1 - x0 < x + space_before + w) {

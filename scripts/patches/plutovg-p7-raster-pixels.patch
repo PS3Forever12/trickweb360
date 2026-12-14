@@ -1,0 +1,21 @@
+--- a/plutovg-blend.c
++++ b/plutovg-blend.c
+@@ -314,0 +315,2 @@
++extern void netsurf_raster_pixels(unsigned count);
++
+@@ -316,0 +319 @@
++    netsurf_raster_pixels(length);
+@@ -333,0 +337 @@
++    netsurf_raster_pixels(length);
+@@ -470,0 +475 @@
++    netsurf_raster_pixels(length);
+@@ -487,0 +493 @@
++        unsigned written = 0;
+@@ -491,0 +498 @@
++                ++written;
+@@ -493,0 +501 @@
++                ++written;
+@@ -495,0 +504 @@
++        netsurf_raster_pixels(written);
+@@ -496,0 +506 @@
++        netsurf_raster_pixels(length);

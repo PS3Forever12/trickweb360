@@ -1,0 +1,171 @@
+<!doctype html>
+<html><head><title>Before</title></head><body>
+<div id="box"><i>seed</i></div><pre id="result"></pre>
+<form id="settings" action="/submit" method="post">
+<input id="field" name="field" value="initial">
+<input id="flag" name="flag" type="checkbox" checked>
+<textarea id="notes" name="notes">original</textarea>
+<select id="pick" name="pick"><option value="one">One</option><option value="two" selected>Two</option></select>
+</form>
+<input form="settings" name="outside" value="external">
+<script>
+document.write('<b id="written">writer</b>');
+document.writeln('<b id="written2">second</b>');
+const box = document.getElementById('box');
+const result = document.getElementById('result');
+const results = [];
+let passed = 0;
+function check(name, fn) {
+  try {
+    if (!fn()) throw Error('assertion');
+    results.push('PASS ' + name);
+    ++passed;
+  } catch (error) { results.push('FAIL ' + name + ': ' + error); }
+}
+let ready = false, windowLoad = 0, documentLoad = 0;
+const states = [document.readyState];
+document.onreadystatechange = () => states.push(document.readyState);
+document.addEventListener('DOMContentLoaded', () => { ready = true; });
+document.addEventListener('load', () => { ++documentLoad; });
+window.onload = () => { ++windowLoad; };
+window.addEventListener('load', () => {
+  check('document.write/writeln', () =>
+    document.getElementById('written').previousSibling.nodeName === 'SCRIPT' &&
+    document.getElementById('written').nextSibling.id === 'written2' &&
+    document.getElementById('written2').nextSibling.nodeType === 3);
+  check('load + DOMContentLoaded', () => ready && windowLoad === 1 && documentLoad === 1);
+  check('location', () => location.href ===
+    location.protocol + '//' + location.host + location.pathname + location.search + location.hash &&
+    location.origin === location.protocol + '//' + location.host &&
+    location.host === location.hostname + (location.port ? ':' + location.port : '') &&
+    location.protocol === 'http:' && location.hostname.length > 0 &&
+    location.pathname === '/self-test.html');
+  check('head/title/innerText', () => {
+    document.title = 'After';
+    box.firstChild.innerText = 'new';
+    return document.head.tagName === 'HEAD' && document.title === 'After' &&
+      box.firstChild.textContent === 'new';
+  });
+  check('structure', () => {
+    const first = box.firstChild;
+    const clone = first.cloneNode(true);
+    first.cloneNode(false).remove();
+    const empty = document.createElement('span');
+    box.insertBefore(empty, first);
+    box.replaceChild(clone, empty);
+    box.prepend('start'); box.append('end');
+    const ok = clone.parentNode === box && clone.nextSibling === first &&
+      first.previousSibling === clone && box.children.length === 2 &&
+      box.childNodes.length === 4 && clone.textContent === 'new' &&
+      box.lastChild.textContent === 'end';
+    clone.remove();
+    return ok && clone.parentNode === null;
+  });
+  check('attributes/dataset/class/style', () => {
+    box.setAttribute('data-x', '1');
+    box.dataset.longName = '2';
+    box.classList.add('one');
+    box.classList.toggle('two');
+    box.classList.remove('one');
+    box.style.backgroundColor = 'red';
+    box.style.setProperty('color', 'blue');
+    box.removeAttribute('data-x');
+    return !box.hasAttribute('data-x') && box.getAttribute('data-long-name') === '2' &&
+      box.dataset.longName === '2' && !box.classList.contains('one') &&
+      box.classList.contains('two') && box.style.backgroundColor === 'red' &&
+      box.style.getPropertyValue('color') === 'blue';
+  });
+  check('search', () => document.getElementsByClassName('two')[0] === box &&
+    box.getElementsByTagName('i')[0].closest('.two') === box && box.matches('div.two'));
+  check('events', () => {
+    let calls = 0;
+    window.addEventListener('click', () => { calls += 100; });
+    box.onclick = e => { ++calls; e.stopPropagation(); e.preventDefault(); };
+    const accepted = box.dispatchEvent(new Event('click', {bubbles:true,cancelable:true}));
+    window.dispatchEvent(new Event('click'));
+    return !accepted && calls === 101;
+  });
+  check('stubs: dialogs/history/storage', () => {
+    alert('test');
+    history.pushState({a:1}, '', '/first');
+    history.replaceState({b:2}, '', 'next?q=2');
+    localStorage.setItem('test', '1');
+    sessionStorage.setItem('test', '2');
+    return confirm('test') === false && prompt('test') === null &&
+      location.pathname === '/next' && location.search === '?q=2' && history.state.b === 2 &&
+      localStorage.getItem('test') === '1' && sessionStorage.getItem('test') === '2';
+  });
+  setTimeout(checkFormsAndFragments, 1);
+});
+function checkFormsAndFragments() {
+  check('createDocumentFragment', () => {
+    const fragment = document.createDocumentFragment(), child = document.createElement('b');
+    fragment.appendChild(child);
+    box.appendChild(fragment);
+    const first = child.parentNode === box && fragment.childNodes.length === 0;
+    const second = document.createTextNode('move');
+    fragment.appendChild(second);
+    box.insertBefore(fragment, child);
+    return fragment.nodeType === 11 && first && fragment.firstChild === null &&
+      second.nextSibling === child && child.previousSibling === second;
+  });
+  const shell = document.createElement('div'), target = document.createElement('i');
+  shell.appendChild(target);
+  check('insertAdjacentHTML four positions', () => {
+    target.insertAdjacentHTML('beforebegin','<b>A</b>');
+    target.insertAdjacentHTML('afterbegin','<b>B</b>');
+    target.insertAdjacentHTML('beforeend','<b>C</b>');
+    target.insertAdjacentHTML('afterend','<b>D</b>');
+    const table = document.createElement('table');
+    table.insertAdjacentHTML('beforeend','<tr><td>cell</td></tr>');
+    return shell.textContent === 'ABCD' && target.textContent === 'BC' &&
+      table.querySelector('tbody > tr > td').textContent === 'cell';
+  });
+  check('insertAdjacentText four positions', () => {
+    target.insertAdjacentText('beforebegin','<a>');
+    target.insertAdjacentText('afterbegin','<b>');
+    target.insertAdjacentText('beforeend','<c>');
+    target.insertAdjacentText('afterend','<d>');
+    return shell.textContent === 'A<a><b>BC<c><d>D' && target.children.length === 2;
+  });
+  check('readyState', () => states.join('/') === 'loading/interactive/complete');
+  check('forms: elements, value, checked, submit, reset', () => {
+    const form = document.getElementById('settings');
+    const {field,flag,notes,pick} = form.elements;
+    if (form.elements.length !== 5 || form.elements.namedItem('outside')?.value !== 'external')
+      throw Error('elements: '+form.elements.length+' / '+form.elements.namedItem('outside')?.value);
+    field.value = 'edited';
+    flag.checked = false;
+    notes.value = 'edited notes';
+    pick.value = 'absent';
+    if (pick.value !== '') throw Error('unmatched select: '+pick.value);
+    pick.value = 'one';
+    const changed = field.value === 'edited' && !flag.checked &&
+      notes.value === 'edited notes' && pick.value === 'one';
+    let events = 0;
+    form.addEventListener('submit', () => { ++events; });
+    form.submit();
+    form.reset();
+    if (!(changed && events === 0 && field.value === 'initial' && flag.checked &&
+      notes.value === 'original' && pick.value === 'two'))
+      throw Error('reset: '+[changed,events,field.value,flag.checked,notes.value,pick.value].join('/'));
+    return true;
+  });
+  check('cookie isolated jar', () => {
+    document.cookie = 'theme=dark; Path=/private; Expires=Thu, 01 Jan 1970 00:00:00 GMT';
+    document.cookie = 'token=a=b; Secure';
+    document.cookie = 'theme=light';
+    return document.cookie === 'theme=light; token=a=b';
+  });
+  check('document.write after parse', () => {
+    document.write('<!doctype html><main id="replacement"></main>');
+    document.writeln('<aside id="append-write">appended</aside>');
+    return document.getElementById('box') === null && !!document.getElementById('replacement') &&
+      document.getElementById('append-write').textContent === 'appended';
+  });
+  document.getElementById('replacement').textContent =
+    results.concat((passed === results.length ? 'PASS ' : 'FAIL ') + passed + '/' + results.length).join('\n');
+}
+document.body.setAttribute('data-initial', 'yes');
+</script>
+<p id="tail">tail</p></body></html>

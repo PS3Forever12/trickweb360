@@ -1,0 +1,56 @@
+--- a/src/css/shorthand.cpp
++++ b/src/css/shorthand.cpp
+@@ -21,7 +21,7 @@
+ 
+ // Split a CSS value string into whitespace-separated parts,
+ // respecting quoted strings and parenthesized groups.
+-std::vector<std::string> splitValue(const std::string& value) {
++std::vector<std::string> splitValue(const std::string& value, bool splitSlash = false) {
+     std::vector<std::string> parts;
+     std::string current;
+     int parenDepth = 0;
+@@ -44,6 +44,12 @@
+         if (c == '(') { parenDepth++; current += c; continue; }
+         if (c == ')') { parenDepth--; current += c; continue; }
+         if (parenDepth > 0) { current += c; continue; }
++        if (splitSlash && c == '/') {
++            if (!current.empty()) parts.push_back(std::move(current));
++            current.clear();
++            parts.emplace_back("/");
++            continue;
++        }
+         if (std::isspace(static_cast<unsigned char>(c))) {
+             if (!current.empty()) {
+                 parts.push_back(current);
+@@ -650,9 +656,29 @@
+         return {{property, value}};
+     }
+ 
+-    // grid-template shorthand — just store sub-properties
+     if (property == "grid-template") {
+-        return {{property, value}};
++        if (value == "none")
++            return {{"grid-template-rows", "none"}, {"grid-template-columns", "none"},
++                    {"grid-template-areas", "none"}};
++
++        const auto tokens = splitValue(value, true);
++        std::string rows, columns;
++        bool afterSlash = false;
++        for (const auto& token : tokens) {
++            if (token == "/") {
++                if (afterSlash || rows.empty()) return {{property, value}};
++                afterSlash = true;
++                continue;
++            }
++            // Quoted area rows use a separate grammar.
++            if (token.front() == '\'' || token.front() == '"') return {{property, value}};
++            auto& target = afterSlash ? columns : rows;
++            if (!target.empty()) target += ' ';
++            target += token;
++        }
++        if (!afterSlash || columns.empty()) return {{property, value}};
++        return {{"grid-template-rows", rows}, {"grid-template-columns", columns},
++                {"grid-template-areas", "none"}};
+     }
+ 
+     // place-items shorthand: align-items justify-items

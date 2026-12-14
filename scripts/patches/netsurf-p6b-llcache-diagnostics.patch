@@ -1,0 +1,72 @@
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -1910,6 +1910,13 @@
+  * \param result	  Pointer to location to receive retrieved object
+  * \return NSERROR_OK on success, appropriate error otherwise
+  */
++static void (*trick_llcache_miss)(const char *url, const char *reason);
++
++void trick_llcache_trace(void (*callback)(const char *, const char *))
++{
++	trick_llcache_miss = callback;
++}
++
+ static nserror
+ llcache_object_retrieve_from_cache(nsurl *url,
+ 				   uint32_t flags,
+@@ -2025,6 +2032,21 @@
+ 			newest->candidate_count++;
+ 			obj->candidate = newest;
+ 
++			if (trick_llcache_miss) {
++				const char *reason = "expired";
++				for (size_t i = 0; i < newest->num_headers; ++i) {
++					const llcache_header *header = &newest->headers[i];
++					http_cache_control *cc;
++					if (strcasecmp(header->name, "Cache-Control") == 0 &&
++					    http_parse_cache_control(header->value, &cc) == NSERROR_OK) {
++						if (http_cache_control_no_store(cc))
++							reason = "no-store";
++						http_cache_control_destroy(cc);
++					}
++				}
++				trick_llcache_miss(nsurl_access(url), reason);
++			}
++
+ 			/* Attempt to kick-off fetch */
+ 			error = llcache_object_fetch(obj, flags, referer, post,
+ 						     redirect_count, hsts_in_use);
+@@ -2058,6 +2080,9 @@
+ 		}
+ 	}
+ 
++	if (trick_llcache_miss)
++		trick_llcache_miss(nsurl_access(url), newest ? "evicted" : "absent");
++
+ 	/* Attempt to kick-off fetch */
+ 	error = llcache_object_fetch(obj, flags, referer, post,
+ 			redirect_count, hsts_in_use);
+@@ -3753,6 +3778,23 @@
+ }
+ 
+ 
++/* NetSurf memory-only frontend diagnostics. Includes active uncacheable entries. */
++void trick_llcache_usage(size_t *entries, size_t *bytes)
++{
++	*entries = *bytes = 0;
++	if (!llcache)
++		return;
++	llcache_object *lists[] = {llcache->cached_objects, llcache->uncached_objects};
++	for (size_t i = 0; i < sizeof(lists) / sizeof(*lists); ++i) {
++		for (llcache_object *object = lists[i]; object; object = object->next) {
++			++*entries;
++			*bytes += total_object_size(object);
++			if (object->source_data && object->source_alloc > object->source_len)
++				*bytes += object->source_alloc - object->source_len;
++		}
++	}
++}
++
+ /******************************************************************************
+  * Public API								      *
+  ******************************************************************************/

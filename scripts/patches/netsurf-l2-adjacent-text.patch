@@ -1,0 +1,79 @@
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -986,0 +987,71 @@
++/* Hubbub can emit a character reference as its own adjacent text node.
++ * Shape the contiguous inline text together so entity boundaries (such as
++ * the two sides of &nbsp;) do not become false wrap opportunities. */
++static dom_exception box_text_run(struct box_construct_ctx *ctx, dom_string **result)
++{
++	dom_exception err = dom_characterdata_get_data(ctx->n, result);
++	if (err != DOM_NO_ERR || *result == NULL)
++		return err;
++
++	uint8_t *buffer = NULL;
++	size_t length = dom_string_byte_length(*result), capacity = 0;
++	for (;;) {
++		dom_node *next = NULL;
++		dom_node_type type;
++		err = dom_node_get_next_sibling(ctx->n, &next);
++		if (err != DOM_NO_ERR || next == NULL)
++			break;
++		err = dom_node_get_node_type(next, &type);
++		if (err != DOM_NO_ERR || type != DOM_TEXT_NODE) {
++			dom_node_unref(next);
++			break;
++		}
++
++		dom_string *part = NULL;
++		err = dom_characterdata_get_data(next, &part);
++		if (err != DOM_NO_ERR || part == NULL) {
++			dom_node_unref(next);
++			break;
++		}
++		const size_t size = dom_string_byte_length(part);
++		if (size > SIZE_MAX - length) {
++			err = DOM_NO_MEM_ERR;
++		} else if (length + size > capacity) {
++			size_t needed = length + size;
++			size_t allocated = needed <= SIZE_MAX / 2 ? needed * 2 : needed;
++			uint8_t *grown = realloc(buffer, allocated);
++			if (grown == NULL) {
++				err = DOM_NO_MEM_ERR;
++			} else {
++				if (buffer == NULL && length != 0)
++					memcpy(grown, dom_string_data(*result), length);
++				buffer = grown;
++				capacity = allocated;
++			}
++		}
++		if (err == DOM_NO_ERR && size != 0) {
++			memcpy(buffer + length, dom_string_data(part), size);
++			length += size;
++		}
++		dom_string_unref(part);
++		if (err != DOM_NO_ERR) {
++			dom_node_unref(next);
++			break;
++		}
++		dom_node_unref(ctx->n);
++		ctx->n = next;
++	}
++	if (buffer != NULL && err == DOM_NO_ERR) {
++		dom_string_unref(*result);
++		*result = NULL;
++		err = dom_string_create(buffer, length, result);
++	}
++	free(buffer);
++	if (err != DOM_NO_ERR) {
++		dom_string_unref(*result);
++		*result = NULL;
++	}
++	return err;
++}
++
++
+@@ -1006 +1077 @@
+-	err = dom_characterdata_get_data(ctx->n, &content);
++	err = box_text_run(ctx, &content);
+@@ -1277,0 +1349 @@
++				next = ctx->n;

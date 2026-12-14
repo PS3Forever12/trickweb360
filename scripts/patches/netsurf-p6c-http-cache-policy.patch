@@ -1,0 +1,32 @@
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -169,0 +170 @@
++	bool no_store; /**< Response must not satisfy another request. */
+@@ -593,2 +594,2 @@
+-	if (http_cache_control_no_cache(cc) ||
+-			http_cache_control_no_store(cc)) {
++	object->no_store |= http_cache_control_no_store(cc);
++	if (http_cache_control_no_cache(cc) || object->no_store) {
+@@ -1782 +1783 @@
+-static inline bool llcache__scheme_is_persistable(const nsurl *url)
++bool trick_llcache_url_persistable(const nsurl *url)
+@@ -1783,0 +1785,3 @@
++	if (nsurl_has_component(url, NSURL_QUERY))
++		return false;
++
+@@ -1863 +1867 @@
+-	if (!llcache__scheme_is_persistable(object->url)) {
++	if (!trick_llcache_url_persistable(object->url)) {
+@@ -1930,0 +1935 @@
++	bool skipped_no_store = false;
+@@ -1940,0 +1946,4 @@
++		if (obj->no_store && nsurl_compare(obj->url, url, NSURL_COMPLETE)) {
++			skipped_no_store = true;
++			continue;
++		}
+@@ -2084 +2093 @@
+-		trick_llcache_miss(nsurl_access(url), newest ? "evicted" : "absent");
++		trick_llcache_miss(nsurl_access(url), newest ? "evicted" : (skipped_no_store ? "no-store" : "absent"));
+@@ -2844 +2853 @@
+-		if (!llcache__scheme_is_persistable(object->url)) {
++		if (object->no_store || !trick_llcache_url_persistable(object->url)) {

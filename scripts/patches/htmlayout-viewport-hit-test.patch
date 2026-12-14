@@ -1,0 +1,38 @@
+diff --git a/include/htmlayout/htmlayout_c.h b/include/htmlayout/htmlayout_c.h
+index b18a569..93b3c1d 100644
+--- a/include/htmlayout/htmlayout_c.h
++++ b/include/htmlayout/htmlayout_c.h
+@@ -157,6 +157,10 @@ HTMLAYOUT_API size_t hl_node_text_run_count(const hl_node* node);
+ HTMLAYOUT_API bool hl_node_get_text_run(const hl_node* node, size_t index, hl_text_run* out);
+ HTMLAYOUT_API const char* hl_node_get_style(const hl_node* node, const char* prop_name);
+ HTMLAYOUT_API hl_node* hl_document_hit_test(hl_document* doc, float x, float y);
++
++/* Point and scroll are in CSS pixels. Point is relative to the viewport. */
++HTMLAYOUT_API hl_node* hl_document_hit_test_viewport(hl_document* doc, float x, float y,
++                                                     float scroll_x, float scroll_y);
+ HTMLAYOUT_API bool hl_parse_color(const char* css_color, hl_color* out);
+ 
+ #ifdef __cplusplus
+diff --git a/src/c_api/htmlayout_c.cpp b/src/c_api/htmlayout_c.cpp
+index 1ec4c8c..af6fa8c 100644
+--- a/src/c_api/htmlayout_c.cpp
++++ b/src/c_api/htmlayout_c.cpp
+@@ -669,6 +669,18 @@ HTMLAYOUT_API hl_node* hl_document_hit_test(hl_document* doc, float x, float y)
+     }
+ }
+ 
++HTMLAYOUT_API hl_node* hl_document_hit_test_viewport(hl_document* doc, float x, float y,
++                                                     float scroll_x, float scroll_y) {
++    if (!doc || !doc->root) return nullptr;
++    try {
++        LayoutNode* hit = hitTest(static_cast<LayoutNode*>(doc->root),
++                                  x + scroll_x, y + scroll_y, scroll_x, scroll_y);
++        return static_cast<hl_node*>(hit);
++    } catch (...) {
++        return nullptr;
++    }
++}
++
+ HTMLAYOUT_API bool hl_parse_color(const char* css_color, hl_color* out) {
+     if (!css_color || !out) return false;
+     try {

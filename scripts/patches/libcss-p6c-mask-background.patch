@@ -1,0 +1,42 @@
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -9,0 +10 @@
++#include <strings.h>
+@@ -1842,0 +1844,10 @@
++/* L5 CPU fallback for URL mask icons. The normal declaration parser
++ * still owns token validation, URL resolution and the cascade. */
++static void (*trick_mask_url)(const char *url);
++void trick_css_mask_trace(void (*callback)(const char *));
++
++void trick_css_mask_trace(void (*callback)(const char *))
++{
++	trick_mask_url = callback;
++}
++
+@@ -1862,2 +1873,14 @@
+-	if (i == LAST_PROP + 1)
+-		return CSS_INVALID;
++	const css_token *mask_uri = NULL;
++	if (i == LAST_PROP + 1) {
++		const char *name = lwc_string_data(property->idata);
++		if (strcasecmp(name, "mask-image") != 0 &&
++		    strcasecmp(name, "-webkit-mask-image") != 0)
++			return CSS_INVALID;
++
++		int32_t value = *ctx;
++		consumeWhitespace(vector, &value);
++		mask_uri = parserutils_vector_peek(vector, value);
++		if (mask_uri == NULL || mask_uri->type != CSS_TOKEN_URI)
++			return CSS_INVALID;
++		i = BACKGROUND_IMAGE;
++	}
+@@ -1907,0 +1931,9 @@
++	}
++
++	if (mask_uri != NULL && trick_mask_url != NULL) {
++		lwc_string *absolute = NULL;
++		if (c->sheet->resolve(c->sheet->resolve_pw, c->sheet->url,
++				mask_uri->idata, &absolute) == CSS_OK) {
++			trick_mask_url(lwc_string_data(absolute));
++			lwc_string_unref(absolute);
++		}

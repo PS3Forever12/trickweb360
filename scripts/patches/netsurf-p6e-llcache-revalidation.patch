@@ -1,0 +1,63 @@
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -1923,0 +1924,25 @@
++static void (*trick_llcache_state)(const char *, size_t, bool, bool, size_t, const char *);
++
++void trick_llcache_trace_state(void (*callback)(const char *, size_t, bool, bool, size_t, const char *))
++{
++	trick_llcache_state = callback;
++}
++
++void trick_llcache_usage(size_t *, size_t *);
++
++static void llcache_trace_state(nsurl *url, llcache_object *object, const char *event)
++{
++	if (!trick_llcache_state)
++		return;
++	size_t entries, bytes, refs = 0;
++	trick_llcache_usage(&entries, &bytes);
++	if (object) {
++		for (llcache_object_user *user = object->users; user; user = user->next)
++			++refs;
++		refs += object->candidate_count;
++	}
++	trick_llcache_state(nsurl_access(url), entries,
++			object != NULL && object->source_data != NULL,
++			object != NULL && !llcache_object_is_fresh(object), refs, event);
++}
++
+@@ -1957,0 +1983,2 @@
++	llcache_trace_state(url, newest, "lookup");
++
+@@ -3721 +3748 @@
+-		tot += object->source_len;
++		tot += max(object->source_len, object->source_alloc);
+@@ -3791,2 +3817,0 @@
+-			if (object->source_data && object->source_alloc > object->source_len)
+-				*bytes += object->source_alloc - object->source_len;
+@@ -3846 +3871 @@
+-	/* Stale cacheable objects with no users or pending fetches */
++	/* Discard stale objects that cannot be conditionally revalidated. */
+@@ -3854,0 +3880,9 @@
++		/* Freshness controls reuse without a request, not residency. Keep
++		 * complete bodies with validators until normal budget eviction.
++		 * Empty 304 placeholders and no-store objects are never retained
++		 * by this rule. */
++		const bool revalidatable = !purge && !object->no_store &&
++			object->source_data != NULL && object->source_len != 0 &&
++			object->fetch.state == LLCACHE_FETCH_COMPLETE &&
++			(object->cache.etag != NULL || object->cache.last_modified != 0);
++
+@@ -3858 +3892 @@
+-		    (remaining_lifetime <= 0)) {
++		    (remaining_lifetime <= 0) && !revalidatable) {
+@@ -3859,0 +3894 @@
++			llcache_trace_state(object->url, object, "discard-stale");
+@@ -3900,0 +3936 @@
++			llcache_size -= max(object->source_len, object->source_alloc);
+@@ -3903,2 +3938,0 @@
+-			llcache_size -=	object->source_len;
+-
+@@ -3961 +3995 @@
+-			llcache_size -=	object->source_len + sizeof(*object);
++			llcache_size -= total_object_size(object);
