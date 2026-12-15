@@ -1,15 +1,36 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "form_submission.h"
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef __XSDK__
+#include <xsdk/log.h>
+#endif
 
 #include <lexbor/dom/interfaces/element.h>
 #include <lexbor/dom/interfaces/node.h>
 #include <lexbor/tag/tag.h>
 
 enum { FORM_FIELDS = 64, FORM_BYTES = 64 * 1024 };
+
+/* A6: строки формы — новые префиксы formdata: и form: file field skipped. */
+static void form_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void form_log(const char *format, ...)
+{
+    char line[256];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+#ifdef __XSDK__
+    xsdk_log_write("%s", line);
+#else
+    printf("%s\n", line);
+#endif
+}
 
 static bool tag(const lxb_dom_node_t *node, lxb_tag_id_t id)
 {
@@ -484,9 +505,14 @@ static bool gather(struct form_submission *out, lxb_dom_node_t *form, lxb_dom_no
             continue;
         if ((button || same(type, "submit") || same(type, "image")) && node != submitter)
             continue;
-        // File controls and image coordinates require native user-input state.
-        if (same(type, "file") || same(type, "image"))
-            return false;
+        /* A6: файловые поля на этом этапе пропускаем с логом; image-координаты
+         * без пользовательского ввода не отправляем. */
+        if (same(type, "file")) {
+            form_log("form: file field skipped name=%s", name);
+            continue;
+        }
+        if (same(type, "image"))
+            continue;
         if (input && (same(type, "checkbox") || same(type, "radio"))) {
             if (!has_attr(node, "checked"))
                 continue;
@@ -527,6 +553,40 @@ static bool append_encoded(char **out, const char *end, const char *value)
     return true;
 }
 
+/* A6: text/plain — строки name=value с переводом строки, без %-кодирования. */
+static bool encode_text_plain(struct form_submission *out, char *body, size_t size)
+{
+    char *next = body;
+    const char *end = body + size - 1;
+    for (size_t i = 0; i < out->count; ++i) {
+        const char *parts[3] = { out->fields[i].name, "=", out->fields[i].value };
+        for (int p = 0; p < 3; ++p) {
+            const char *text = parts[p] ? parts[p] : "";
+            while (*text) {
+                if (*text == '\r' || *text == '\n') {
+                    if (*text == '\r' && text[1] == '\n')
+                        ++text;
+                    if (end - next < 2)
+                        return false;
+                    *next++ = '\r';
+                    *next++ = '\n';
+                } else {
+                    if (next == end)
+                        return false;
+                    *next++ = *text;
+                }
+                ++text;
+            }
+        }
+        if (end - next < 2)
+            return false;
+        *next++ = '\r';
+        *next++ = '\n';
+    }
+    *next = 0;
+    return true;
+}
+
 static bool encode(struct form_submission *out, char *body, size_t size)
 {
     char *next = body;
@@ -555,6 +615,7 @@ void form_submission_free(struct form_submission *out)
     }
     free(out->fields);
     free((void *)out->request.body);
+    free((void *)out->request.headers);
     *out = (struct form_submission){0};
 }
 
@@ -580,7 +641,7 @@ bool form_submission_prepare(lxb_dom_node_t *form, lxb_dom_node_t *submitter,
     if (!method) method = attr(form, "method");
     if (!action) action = attr(form, "action");
     if (!encoding) encoding = attr(form, "enctype");
-    if (same(method, "dialog") || (same(method, "post") && same(encoding, "text/plain")))
+    if (same(method, "dialog"))
         return false;
     out->post = same(method, "post");
     char base[512];
@@ -598,11 +659,31 @@ bool form_submission_prepare(lxb_dom_node_t *form, lxb_dom_node_t *submitter,
     out->fields = calloc(FORM_FIELDS, sizeof(*out->fields));
     if (!out->fields || !gather(out, form, submitter, root))
         goto fail;
+    {
+        const char *enctype_name = out->post ?
+            (same(encoding, "multipart/form-data") ? "multipart/form-data" :
+             same(encoding, "text/plain") ? "text/plain" : "application/x-www-form-urlencoded") :
+            "application/x-www-form-urlencoded";
+        form_log("formdata: fields=%zu enctype=%s", out->count, enctype_name);
+    }
     if (out->post) {
         if (same(encoding, "multipart/form-data")) {
             out->request.method = WEB_REQUEST_POST_MULTIPART;
             out->request.fields = out->fields;
             out->request.field_count = out->count;
+        } else if (same(encoding, "text/plain")) {
+            const size_t max_body = 256 * 1024;
+            char *body = malloc(max_body);
+            out->request.body = body;
+            if (!body || !encode_text_plain(out, body, max_body))
+                goto fail;
+            out->request.method = WEB_REQUEST_POST_URLENCODED;
+            out->request.body_size = strlen(body);
+            char *headers = malloc(32);
+            if (!headers)
+                goto fail;
+            strcpy(headers, "Content-Type: text/plain");
+            out->request.headers = headers;
         } else {
             const size_t max_body = 256 * 1024;
             char *body = malloc(max_body);
@@ -632,4 +713,28 @@ bool form_submission_prepare(lxb_dom_node_t *form, lxb_dom_node_t *submitter,
 fail:
     form_submission_free(out);
     return false;
+}
+
+bool form_collect_fields(lxb_dom_node_t *form, lxb_dom_node_t *submitter,
+                         struct form_submission *out)
+{
+    *out = (struct form_submission){0};
+    if (!form || !tag(form, LXB_TAG_FORM))
+        return false;
+    lxb_dom_node_t *root = form;
+    while (root->parent)
+        root = root->parent;
+    out->fields = calloc(FORM_FIELDS, sizeof(*out->fields));
+    if (!out->fields)
+        return false;
+    if (!gather(out, form, submitter, root)) {
+        form_submission_free(out);
+        return false;
+    }
+    const char *encoding = attr(form, "enctype");
+    const char *enctype_name = same(encoding, "multipart/form-data") ? "multipart/form-data" :
+                               same(encoding, "text/plain") ? "text/plain" :
+                               "application/x-www-form-urlencoded";
+    form_log("formdata: fields=%zu enctype=%s", out->count, enctype_name);
+    return true;
 }

@@ -38,6 +38,9 @@ bool form_submission_from_button(lxb_dom_node_t *submitter, const char *document
 bool form_submission_prepare(lxb_dom_node_t *form, lxb_dom_node_t *submitter,
                              const char *document_url, const char *base_href,
                              struct form_submission *out);
+/* A6: собрать только поля формы (текстовые, без файлов) — для JS FormData(form). */
+bool form_collect_fields(lxb_dom_node_t *form, lxb_dom_node_t *submitter,
+                         struct form_submission *out);
 void form_submission_free(struct form_submission *form);
 
 #endif

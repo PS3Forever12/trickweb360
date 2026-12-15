@@ -403,7 +403,7 @@ enum tree_operation { TREE_FIND, TREE_ELEMENT, TREE_TEXT, TREE_PARENT, TREE_CHIL
                       TREE_INSERT, TREE_REMOVE, TREE_TAG, TREE_QUERY, TREE_ROOT, TREE_HTML, TREE_CLONE, TREE_MATCH,
                       TREE_WRITE, TREE_LOCATION, TREE_DIALOG, TREE_FRAGMENT, TREE_ADJACENT,
                       TREE_FORM_ELEMENTS, TREE_SUBMIT, TREE_RESET, TREE_CHECKED, TREE_RECT,
-                      TREE_SUBMIT_BLOCKED };
+                      TREE_SUBMIT_BLOCKED, TREE_FORM_DATA };
 
 static lxb_dom_node_t *dom_next_in(lxb_dom_node_t *node, lxb_dom_node_t *root)
 {
@@ -543,6 +543,45 @@ static bool dom_restore_control(struct script_run *run, lxb_dom_node_t *node)
         return dom_boolean(node, "checked", dom_has_attr(entry->initial, "checked"));
     }
     return true;
+}
+
+/* A6: поля формы для JS FormData(form) — массив пар [name, value] строк. */
+static JSValue dom_form_data(JSContext *ctx, struct script_run *run, lxb_dom_node_t *form)
+{
+    (void)run;
+    if (!form || form->local_name != LXB_TAG_FORM)
+        return JS_ThrowTypeError(ctx, "Expected form");
+    struct form_submission submission;
+    if (!form_collect_fields(form, NULL, &submission))
+        return JS_NewArray(ctx);
+    JSValue list = JS_NewArray(ctx);
+    if (JS_IsException(list)) {
+        form_submission_free(&submission);
+        return list;
+    }
+    for (size_t i = 0; i < submission.count; ++i) {
+        const struct web_form_field *field = &submission.fields[i];
+        JSValue pair = JS_NewArray(ctx);
+        if (JS_IsException(pair)) {
+            JS_FreeValue(ctx, list);
+            form_submission_free(&submission);
+            return pair;
+        }
+        const size_t name_length = strlen(field->name);
+        JSValue name = JS_NewStringLen(ctx, field->name, name_length);
+        JSValue value = JS_NewStringLen(ctx, field->value ? field->value : "", field->value ? field->size : 0);
+        if (JS_IsException(name) || JS_IsException(value) ||
+            JS_SetPropertyUint32(ctx, pair, 0, name) < 0 ||
+            JS_SetPropertyUint32(ctx, pair, 1, value) < 0 ||
+            JS_SetPropertyUint32(ctx, list, (uint32_t)i, pair) < 0) {
+            JS_FreeValue(ctx, pair);
+            JS_FreeValue(ctx, list);
+            form_submission_free(&submission);
+            return JS_EXCEPTION;
+        }
+    }
+    form_submission_free(&submission);
+    return list;
 }
 
 static JSValue dom_form(JSContext *ctx, struct script_run *run, lxb_dom_node_t *form, int op,
@@ -751,6 +790,8 @@ static JSValue dom_tree(JSContext *ctx, JSValueConst self, int argc, JSValueCons
         run->changed = true;
         return JS_UNDEFINED;
     }
+    if (op == TREE_FORM_DATA)
+        return dom_form_data(ctx, run, node);
     if (op == TREE_RECT) {
         if (node->type != LXB_DOM_NODE_TYPE_ELEMENT)
             return JS_NULL;

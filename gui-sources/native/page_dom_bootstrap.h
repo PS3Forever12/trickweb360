@@ -40,6 +40,29 @@
     "const records=new Map();\n" \
     "let notifyPending=false;\n" \
     "const eventClock=Date.now();\n" \
+    "const formDataStore=new WeakMap();\n" \
+    "class FormData{\n" \
+    "constructor(form){\n" \
+    "const list=[];formDataStore.set(this,list);\n" \
+    "if(form!==undefined&&form!==null){\n" \
+    "if(!keys.has(form))throw new TypeError('Expected a form element');\n" \
+    "const pairs=tree(24,keys.get(form));\n" \
+    "if(Array.isArray(pairs))for(const pair of pairs)list.push([String(pair[0]),String(pair[1])]);\n" \
+    "}}\n" \
+    "append(name,value){formDataStore.get(this).push([String(name),String(value)]);}\n" \
+    "get(name){name=String(name);for(const [k,v] of formDataStore.get(this))if(k===name)return v;return null;}\n" \
+    "getAll(name){name=String(name);const out=[];for(const [k,v] of formDataStore.get(this))if(k===name)out.push(v);return out;}\n" \
+    "has(name){name=String(name);return formDataStore.get(this).some(([k])=>k===name);}\n" \
+    "delete(name){name=String(name);const list=formDataStore.get(this);for(let i=list.length-1;i>=0;--i)if(list[i][0]===name)list.splice(i,1);}\n" \
+    "set(name,value){name=String(name);value=String(value);const list=formDataStore.get(this);let first=-1;\n" \
+    "for(let i=list.length-1;i>=0;--i)if(list[i][0]===name){if(first>=0)list.splice(first,1);first=i;}\n" \
+    "if(first>=0)list[first][1]=value;else list.push([name,value]);}\n" \
+    "entries(){return formDataStore.get(this).map(([k,v])=>[k,v])[Symbol.iterator]();}\n" \
+    "keys(){return formDataStore.get(this).map(([k])=>k)[Symbol.iterator]();}\n" \
+    "values(){return formDataStore.get(this).map(([,v])=>v)[Symbol.iterator]();}\n" \
+    "forEach(cb,thisArg){for(const [k,v] of formDataStore.get(this))cb.call(thisArg,v,k,this);}\n" \
+    "[Symbol.iterator](){return this.entries();}\n" \
+    "}\n" \
     "class Event {\n" \
     "  constructor(type,options={}){\n" \
     "    eventState.set(this,{\n" \
@@ -425,7 +448,7 @@
     "function node(key,selector){return wrap(tree(0,String(key),selector));}\n" \
     "function initializeDocument(){\n" \
     "globalThis.Event=Event;globalThis.CustomEvent=CustomEvent;globalThis.EventTarget=EventTarget;\n" \
-    "globalThis.MutationObserver=MutationObserver;\n" \
+    "globalThis.MutationObserver=MutationObserver;globalThis.FormData=FormData;\n" \
     "const documentMethods={\n" \
     "...eventMethods,\n" \
     "getElementById:id=>node(id,false),\n" \
