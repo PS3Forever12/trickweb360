@@ -920,6 +920,8 @@ struct engine {
     unsigned images_requested = 0, images_decoded = 0, images_failed = 0, images_skipped = 0;
     unsigned items_drawn = 0, items_culled = 0;
     unsigned nodes = 0;
+    /* A9: сколько элементов получили вычисленный display:grid / inline-grid. */
+    unsigned grid_nodes = 0;
 
     /* ---------- шрифты ---------- */
 
@@ -2845,6 +2847,37 @@ struct engine {
     unsigned stat_display_none = 0;   /* сколько поддеревьев отсечено по display:none */
 };
 
+/* A9: Grid. Считаем элементы с ВЫЧИСЛЕННЫМ display:grid / inline-grid — после
+ * каскада (как просили: «grep по computed style перед layout»), поэтому
+ * учитываются <style>, style="", внешние листы, @media, var() и shorthand.
+ * Это не текст CSS: элемент с display:none внутри не считается. */
+unsigned count_grid_nodes(hl_document *doc)
+{
+    hl_node *root = hl_document_get_root(doc);
+    if (!root)
+        return 0;
+    unsigned count = 0;
+    std::vector<hl_node *> stack;
+    stack.push_back(root);
+    while (!stack.empty()) {
+        hl_node *node = stack.back();
+        stack.pop_back();
+        const char *display = nullptr;
+        if (!hl_node_is_text(node)) {
+            display = hl_node_style_fast(node, "display");
+            if (display && (!std::strcmp(display, "grid") || !std::strcmp(display, "inline-grid")))
+                ++count;
+        }
+        if (display && !std::strcmp(display, "none"))
+            continue;               /* поддерево display:none не рисуется — не считаем */
+        const size_t children = hl_node_child_count(node);
+        for (size_t i = 0; i < children; ++i)
+            if (hl_node *child = hl_node_child_at(node, i))
+                stack.push_back(child);
+    }
+    return count;
+}
+
 /* callbacks для C API */
 float cb_measure(void *ud, const char *text, size_t length, const char *family, float size, const char *weight)
 {
@@ -3002,6 +3035,15 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
                 "cand_per_el=%.0f", match_ms, build_ms, rules_total, candidates, elements,
                 multi_chain, elements ? static_cast<double>(candidates) / static_cast<double>(elements) : 0.0);
         }
+        /* A9: Grid. Решение — вариант A: страницы с display:grid идут путём
+         * htmlayout (он раскладывает grid), обычные — текущим основным путём
+         * (в этой сборке это тоже lexbor + htmlayout, M4 не затронут).
+         * Проверка — по вычисленному стилю, до раскладки. */
+        e->grid_nodes = count_grid_nodes(e->doc);
+        if (e->grid_nodes)
+            log("render: path=htmlayout reason=grid nodes=%u", e->grid_nodes);
+        else
+            log("render: path=htmlayout reason=default nodes=0");
         const clock::time_point boxes_started = clock::now();
         hl_document_layout(e->doc, vp_w, vp_h, &metrics);
         const unsigned boxes_ms = ms_since(boxes_started);
@@ -3050,6 +3092,24 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         e->collect(hl_document_get_root(e->doc), root_clip, 0, 0, 0.0f, 0.0f, initial, false, false);
         e->timing_style = false;
         const unsigned collect_ms = ms_since(list_started);
+        if (e->items.empty() && e->grid_nodes) {
+            /* A9: grid-страница не дала ни одного элемента отрисовки (пустой
+             * экран). Не сдаёмся: повторяем каскад и раскладку с block-fallback
+             * для grid-контейнеров — содержимое должно остаться видимым. */
+            log("render: path=htmlayout reason=grid-fallback nodes=%u", e->grid_nodes);
+            hl_document_add_stylesheet(e->doc, "* { display: block !important; }");
+            hl_document_resolve_styles_at(e->doc, vp_w, vp_h);
+            hl_document_layout(e->doc, vp_w, vp_h, &metrics);
+            hl_document_apply_overflow_clipping(e->doc);
+            if (hl_node *root = hl_document_get_root(e->doc)) {
+                e->items.clear();
+                e->timing_style = true;
+                e->collect(root, root_clip, 0, 0, 0.0f, 0.0f, initial, false, false);
+                e->timing_style = false;
+            }
+            if (!e->items.empty())
+                log("render: path=htmlayout reason=grid-fallback items=%zu", e->items.size());
+        }
         if (e->items.empty()) {
             log("layout: no paintable content, falling back to page status or text");
             browser_layout_close(reinterpret_cast<struct browser_layout *>(e));
