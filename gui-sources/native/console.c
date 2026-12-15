@@ -670,6 +670,99 @@ static bool js_host_in_whitelist(const char *url)
     return match;
 }
 
+#if defined(XB360_LAYOUT)
+/* A12: есть ли в документе <script> (без запуска JS для простых iframe). */
+static bool frame_has_script(const char *body, size_t size)
+{
+    for (size_t i = 0; i + 7 < size; ++i) {
+        if (body[i] != '<')
+            continue;
+        const char *tag = body + i + 1;
+        if (!strncasecmp(tag, "script", 6) &&
+            (tag[6] == ' ' || tag[6] == '\t' || tag[6] == '\r' || tag[6] == '\n' || tag[6] == '>'))
+            return true;
+    }
+    return false;
+}
+
+/* A12: загрузчик документа для <iframe>. layout_htmlayout.cpp зовёт его из
+ * build_tree::iframe; сеть — transport fetch_layout_frame, затем JS вложенного
+ * документа в СВОЁМ live-контексте (свой документ/QuickJS, политика A3: белый
+ * список хоста или бюджет узлов), и на раскладку уходит уже изменённый DOM. */
+static char *load_layout_frame(const char *document, const char *href, size_t *size,
+                               char *final_url, size_t final_url_capacity, long *status)
+{
+    *size = 0;
+    if (status)
+        *status = 0;
+    if (final_url && final_url_capacity)
+        final_url[0] = 0;
+    if (atomic_load(&layout_abort))
+        return NULL;
+    const uint64_t now = monotonic_ms();
+    const uint64_t remaining = layout_resource_deadline > now ? layout_resource_deadline - now : 0;
+    const long timeout = remaining > 4000 ? 4000 : (long)remaining;
+    if (timeout <= 0)
+        return NULL;
+    char *body = fetch_layout_frame(document, href, browser_ca_file(), size, final_url,
+                                    final_url_capacity, status, timeout);
+    if (!body || !*size)
+        return body;
+#ifdef XB360_LEXBOR
+    if (!frame_has_script(body, *size)) {
+        xsdk_log_write("iframe: js live=0 url=%s reason=no-script",
+                       final_url && final_url[0] ? final_url : href);
+        return body;
+    }
+    struct html_prepass prepass;
+    unsigned nodes = 0;
+    bool have_nodes = html_preprocess(body, *size, 2 * 1024 * 1024, &prepass) == 0;
+    if (have_nodes) {
+        nodes = prepass.nodes;
+        if (prepass.rewritten) {
+            free(body);
+            body = prepass.html;
+            *size = prepass.size;
+        }
+    }
+    const char *frame_url = final_url && final_url[0] ? final_url : href;
+    const bool js_enabled = js_host_in_whitelist(frame_url) ||
+                            (have_nodes && nodes <= (unsigned)JS_BUDGET_NODE_LIMIT);
+    if (!js_enabled) {
+        xsdk_log_write("iframe: js live=0 url=%s reason=budget nodes=%u", frame_url, nodes);
+        return body;
+    }
+    struct page frame_page;
+    memset(&frame_page, 0, sizeof(frame_page));
+    snprintf(frame_page.effective_url, sizeof(frame_page.effective_url), "%s", frame_url);
+    struct browser_links links;
+    memset(&links, 0, sizeof(links));
+    struct page_resource_context context = {&frame_page, &links};
+    const unsigned watchdogs_before = browser_script_watchdogs();
+    struct live_markup *live = live_markup_open(body, *size, load_page_script, &context, frame_url);
+    if (live && browser_script_watchdogs() == watchdogs_before) {
+        size_t mutated = 0;
+        char *html = live_markup_snapshot(live, &mutated);
+        if (html && mutated) {
+            free(body);
+            body = html;
+            *size = mutated;
+            xsdk_log_write("iframe: js live=1 url=%s bytes=%zu", frame_url, mutated);
+        } else {
+            free(html);
+            xsdk_log_write("iframe: js live=1 url=%s snapshot=failed", frame_url);
+        }
+    } else {
+        xsdk_log_write("iframe: js live=0 url=%s reason=%s", frame_url,
+                       live ? "watchdog" : "open-failed");
+    }
+    if (live)
+        live_markup_close(live);
+#endif
+    return body;
+}
+#endif
+
 #ifdef XB360_LAYOUT_HTMLAYOUT
 static void form_action_without_query(const char *url, char *out, size_t capacity)
 {
@@ -3665,6 +3758,7 @@ int main(void)
 
 #ifdef XB360_LAYOUT
     browser_layout_set_logger(xsdk_log_write);
+    browser_layout_set_frame_loader(load_layout_frame);
 #endif
     bool network = transport_start() == 0;
     if (!network) {

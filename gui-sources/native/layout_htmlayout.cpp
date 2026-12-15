@@ -60,11 +60,21 @@ namespace {
 
 browser_layout_logger g_logger = nullptr;
 
+/* A12: загрузчик вложенных документов <iframe> (ставится из console.c / host). */
+browser_frame_loader g_frame_loader = nullptr;
+/* Вложенный layout идёт синхронно внутри родительского collect: quiet
+ * глушит его строки layout:*, чтобы журнал не путать с основным документом;
+ * frame_mode включает точный размер канваса вложенного документа. */
+int g_quiet_logs = 0;
+bool g_opening_frame = false;
+int g_frame_fetch_depth = 0;
+int g_frame_render_depth = 0;
+
 void log(const char *format, ...)
 {
-    if (!g_logger)
+    if (!g_logger || g_quiet_logs)
         return;
-    char line[256];
+    char line[1024];
     va_list args;
     va_start(args, format);
     vsnprintf(line, sizeof(line), format, args);
@@ -755,6 +765,7 @@ constexpr unsigned item_text = 1;      /* глифы */
 constexpr unsigned item_image = 2;     /* картинка */
 constexpr unsigned item_shadow = 3;    /* тень под элементом (box-shadow) */
 constexpr unsigned item_bg = 4;        /* фон-картинка (background-image: url) */
+constexpr unsigned item_frame = 5;     /* A12: вложенный документ <iframe> */
 
 struct paint_item {
     unsigned kind;
@@ -767,6 +778,7 @@ struct paint_item {
     int sequence;                      /* стабильный порядок внутри слоя */
     int picture;                       /* item_image: индекс в pictures */
     int bg = -1;                       /* item_bg: индекс в backgrounds */
+    int frame = -1;                    /* item_frame: индекс в frames */
     std::string text;                  /* item_text */
     float size;
     int face;
@@ -789,6 +801,24 @@ struct bg_desc {
     float w = 0.0f, h = 0.0f;      /* размер тайла; 0 — натуральный */
     float off_x = 0.0f, off_y = 0.0f;
     bool repeat_x = true, repeat_y = true;
+};
+
+/* A12: <iframe> как вложенный документ. frame_input — загруженный документ
+ * (HTML после скриптов вложенного контекста), frame_render — его готовый
+ * канвас и прямоугольник в CSS-пикселях родителя. */
+struct frame_input {
+    std::string src;               /* абсолютный URL (или about:blank) */
+    std::string url;               /* конечный URL после редиректов */
+    std::string html;
+    long status = 0;
+    bool ok = false;
+};
+
+struct frame_render {
+    browser_image image{};         /* канвас вложенного документа (владеем) */
+    std::string src;
+    long status = 0;
+    float x = 0, y = 0, w = 0, h = 0;
 };
 
 } // namespace
@@ -924,6 +954,15 @@ struct engine {
     unsigned grid_nodes = 0;
     /* A11: style="" всех элементов — для счётчика var()/@media. */
     std::string inline_css;
+    /* A12: вложенные документы <iframe>. */
+    std::unordered_map<hl_node *, frame_input> frame_inputs;
+    std::vector<frame_render> frames;
+
+    ~engine()
+    {
+        for (auto &frame : frames)
+            browser_image_release(&frame.image);
+    }
 
     /* ---------- шрифты ---------- */
 
@@ -1492,7 +1531,7 @@ struct engine {
 
             std::string next_base = css_base;
             if (tag == "img" || tag == "image" || tag == "source" || tag == "video" || tag == "canvas" ||
-                tag == "input" || tag == "textarea" || tag == "select" || tag == "embed" || tag == "iframe") {
+                tag == "input" || tag == "textarea" || tag == "select" || tag == "embed") {
                 std::string src = attribute(child, "src");
                 if (src.empty())
                     src = attribute(child, "data-src");
@@ -1534,6 +1573,44 @@ struct engine {
                 } else if (aw > 0 && ah > 0) {
                     hl_node_set_intrinsic_size(n, aw, ah);
                 }
+            }
+            if (tag == "iframe") {
+                /* A12: <iframe> — вложенный документ. Размер по умолчанию
+                 * 300x150 (как у replaced-элемента), атрибуты width/height —
+                 * intrinsic size; CSS width/height имеют приоритет. */
+                const float aw = parse_px(attribute(child, "width").c_str(), 0.0f);
+                const float ah = parse_px(attribute(child, "height").c_str(), 0.0f);
+                hl_node_set_intrinsic_size(n, aw > 0 ? aw : 300.0f, ah > 0 ? ah : 150.0f);
+                frame_input input;
+                std::string src = attribute(child, "src");
+                if (!src.empty()) {
+                    std::string resolved = absolute(src, css_base);
+                    if (resolved.empty())
+                        resolved = src;
+                    input.src = resolved;
+                    input.url = resolved;
+                    if (g_frame_loader && g_frame_fetch_depth < 2) {
+                        char final_url[512] = {0};
+                        size_t frame_size = 0;
+                        long frame_status = 0;
+                        ++g_frame_fetch_depth;
+                        char *frame_body = g_frame_loader(css_base.c_str(), resolved.c_str(),
+                                                          &frame_size, final_url, sizeof(final_url),
+                                                          &frame_status);
+                        --g_frame_fetch_depth;
+                        input.status = frame_status;
+                        if (final_url[0])
+                            input.url = final_url;
+                        if (frame_body && frame_size) {
+                            input.html.assign(frame_body, frame_size);
+                            input.ok = true;
+                        }
+                        std::free(frame_body);
+                    }
+                }
+                frame_inputs[n] = std::move(input);
+                ++nodes;
+                continue;           /* фолбэк-содержимое <iframe> не раскладываем */
             }
             if (tag == "svg") {
                 ++nodes;
@@ -1898,6 +1975,23 @@ struct engine {
         items.push_back(std::move(item));
     }
 
+    void push_frame(int index, float x, float y, float w, float h, const float *clip,
+                    int layer, bool fixed)
+    {
+        paint_item item{};
+        item.kind = item_frame;
+        item.frame = index;
+        item.x = z(x); item.y = z(y); item.w = z(w); item.h = z(h);
+        if (clip) { item.cx = z(clip[0]); item.cy = z(clip[1]); item.cw = z(clip[2]); item.ch = z(clip[3]); }
+        else { item.cx = -1e6f; item.cy = -1e6f; item.cw = 2e6f; item.ch = 2e6f; }
+        item.layer = layer;
+        item.sequence = sequence++;
+        item.fixed = fixed;
+        if (!fixed)
+            note_depth(item.y + item.h);
+        items.push_back(std::move(item));
+    }
+
     void push_bg_rect(float x, float y, float w, float h, int index, const float *clip, int layer, bool fixed)
     {
         if (w <= 0.0f || h <= 0.0f || index < 0)
@@ -2207,6 +2301,41 @@ struct engine {
                                                child_clip[0], child_clip[1], child_clip[2], child_clip[3], image_clip))
                 push_image(it->second, abs_x + (c.width - w) * 0.5f, abs_y + (c.height - h) * 0.5f,
                            w, h, image_clip, next_layer, fixed_subtree);
+        }
+
+        if (control && control->tag == "iframe") {
+            /* A12: вложенный документ — отдельный кадр. Содержимое <iframe>
+             * в дерево родителя не попадает; JS вложенного документа уже
+             * выполнен загрузчиком в своём документе/контексте. */
+            auto found = frame_inputs.find(n);
+            if (found != frame_inputs.end() && !hidden) {
+                frame_render frame;
+                frame.src = found->second.src.empty() ? std::string("about:blank") : found->second.src;
+                frame.status = found->second.status;
+                frame.x = abs_x; frame.y = abs_y; frame.w = c.width; frame.h = c.height;
+                if (found->second.ok && c.width > 0.0f && c.height > 0.0f && g_frame_render_depth < 2) {
+                    const unsigned fw = static_cast<unsigned>(std::max(1.0f, std::floor(c.width + 0.5f)));
+                    const unsigned fh = static_cast<unsigned>(std::max(1.0f, std::floor(c.height + 0.5f)));
+                    const bool saved_opening = g_opening_frame;
+                    ++g_quiet_logs;
+                    ++g_frame_render_depth;
+                    g_opening_frame = true;
+                    struct browser_layout *sub = browser_layout_open_viewport(
+                        found->second.html.data(), found->second.html.size(), found->second.url.c_str(),
+                        load, fetch_image, fw, fh, &frame.image);
+                    g_opening_frame = saved_opening;
+                    --g_frame_render_depth;
+                    --g_quiet_logs;
+                    if (sub)
+                        browser_layout_close(sub);
+                }
+                log("iframe: src=%s rect=%.0f,%.0f,%.0f,%.0f status=%ld",
+                    frame.src.c_str(), frame.x, frame.y, frame.w, frame.h, frame.status);
+                const int index = static_cast<int>(frames.size());
+                frames.push_back(std::move(frame));
+                push_frame(index, abs_x, abs_y, c.width, c.height, child_clip, next_layer, fixed_subtree);
+            }
+            return;
         }
 
         if (!hidden && control && control->tag == "option" &&
@@ -2607,15 +2736,14 @@ struct engine {
                       item.color, ix0, iy0, ix1, iy1);
     }
 
-    void draw_image(const paint_item &item, int ix0, int iy0, int ix1, int iy1, int off)
+    /* Общий рисователь RGBA-источника (картинка страницы или канвас iframe). */
+    void draw_source(const browser_image &src, float dx, float dy, float dw, float dh,
+                     int ix0, int iy0, int ix1, int iy1, int off)
     {
-        if (item.picture < 0 || item.picture >= static_cast<int>(pictures.size()))
-            return;
-        const browser_image &src = pictures[item.picture].image;
         if (!src.pixels || !src.width || !src.height)
             return;
-        int x = static_cast<int>(item.x), y = static_cast<int>(item.y) - off;
-        int w = static_cast<int>(item.w + 0.5f), h = static_cast<int>(item.h + 0.5f);
+        int x = static_cast<int>(dx), y = static_cast<int>(dy) - off;
+        int w = static_cast<int>(dw + 0.5f), h = static_cast<int>(dh + 0.5f);
         if (w <= 0 || h <= 0)
             return;
         int x0 = std::max(ix0, x), y0 = std::max(iy0, y);
@@ -2671,6 +2799,22 @@ struct engine {
                 else if (alpha) dst[col] = blend(dst[col], pixel, alpha);
             }
         }
+    }
+
+    void draw_image(const paint_item &item, int ix0, int iy0, int ix1, int iy1, int off)
+    {
+        if (item.picture < 0 || item.picture >= static_cast<int>(pictures.size()))
+            return;
+        draw_source(pictures[item.picture].image, item.x, item.y, item.w, item.h, ix0, iy0, ix1, iy1, off);
+    }
+
+    /* A12: канвас вложенного документа масштабируется в прямоугольник iframe
+     * (при масштабе 1 — пиксель в пиксель) и обрезается его clip-окном. */
+    void draw_frame(const paint_item &item, int ix0, int iy0, int ix1, int iy1, int off)
+    {
+        if (item.frame < 0 || item.frame >= static_cast<int>(frames.size()))
+            return;
+        draw_source(frames[item.frame].image, item.x, item.y, item.w, item.h, ix0, iy0, ix1, iy1, off);
     }
 
     /* Фон-картинка: тайлим внутри бокса элемента и окна отсечения.
@@ -2773,6 +2917,7 @@ struct engine {
                 case item_shadow: draw_shadow(item, ix0, iy0, ix1, iy1, off); break;
             case item_bg: draw_bg(item, ix0, iy0, ix1, iy1, off); break;
                 case item_image: draw_image(item, ix0, iy0, ix1, iy1, off); break;
+                case item_frame: draw_frame(item, ix0, iy0, ix1, iy1, off); break;
                 default: break;
             }
             ++items_drawn;
@@ -3096,6 +3241,12 @@ extern "C" void browser_layout_set_logger(browser_layout_logger logger)
     g_logger = logger;
 }
 
+/* A12: загрузчик вложенных документов <iframe> (console.c / host_render). */
+extern "C" void browser_layout_set_frame_loader(browser_frame_loader loader)
+{
+    g_frame_loader = loader;
+}
+
 /* Масштаб страницы для всех последующих загрузок: 100 = 1 CSS px на пиксель
  * поверхности (на телевизоре нечитаемо), 150 по умолчанию при 720p. */
 extern "C" void browser_layout_set_zoom_percent(unsigned percent)
@@ -3131,22 +3282,34 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         return nullptr;
     }
     const clock::time_point stage_started = clock::now();
+    const bool frame_mode = g_opening_frame;   /* A12: вложенный документ <iframe> */
     engine *e = nullptr;
     try {
         e = new engine();
-        /* Поверхность = то, что реально выводит приставка: до 1280x1024 (4:3 и 5:4).
-         * Страница занимает ВЕСЬ экран, а не 1220x664 внутри рамки. */
-        e->layout_width = std::clamp(static_cast<int>(width), 320, 1280);
-        e->layout_height = std::clamp(static_cast<int>(height), 180, 1024);
-        const unsigned render = g_render_percent ? g_render_percent : 100u;
-        e->canvas_width = std::clamp(static_cast<int>(std::lround(e->layout_width * render / 100.0)),
-                                     200, e->layout_width);
-        e->canvas_height = std::clamp(static_cast<int>(std::lround(e->layout_height * render / 100.0)),
-                                      120, e->layout_height);
+        if (frame_mode) {
+            /* Вложенный документ: вьюпорт = прямоугольник iframe в CSS px,
+             * канвас 1:1 по CSS-пикселям, без общего zoom — родитель сам
+             * масштабирует канвас в свой прямоугольник при отрисовке. */
+            e->layout_width = std::clamp(static_cast<int>(width), 32, 1280);
+            e->layout_height = std::clamp(static_cast<int>(height), 32, 1024);
+            e->canvas_width = e->layout_width;
+            e->canvas_height = e->layout_height;
+            e->zoom = 1.0f;
+        } else {
+            /* Поверхность = то, что реально выводит приставка: до 1280x1024 (4:3 и 5:4).
+             * Страница занимает ВЕСЬ экран, а не 1220x664 внутри рамки. */
+            e->layout_width = std::clamp(static_cast<int>(width), 320, 1280);
+            e->layout_height = std::clamp(static_cast<int>(height), 180, 1024);
+            const unsigned render = g_render_percent ? g_render_percent : 100u;
+            e->canvas_width = std::clamp(static_cast<int>(std::lround(e->layout_width * render / 100.0)),
+                                         200, e->layout_width);
+            e->canvas_height = std::clamp(static_cast<int>(std::lround(e->layout_height * render / 100.0)),
+                                          120, e->layout_height);
+            e->zoom = zoom_from_percent();
+        }
         e->load = load_css;
         e->fetch_image = load_image;
         e->base = url ? url : "";
-        e->zoom = zoom_from_percent();
         /* Вектор растеризуем сразу под конечный размер экрана. */
         browser_image_set_svg_scale(1.5f * e->zoom);
 
@@ -3687,6 +3850,9 @@ extern "C" bool browser_layout_repaint_form(struct browser_layout *layout, struc
         e->items.clear();
         e->sequence = 0;
         e->flow_bottom = 0;
+        for (auto &frame : e->frames)
+            browser_image_release(&frame.image);
+        e->frames.clear();
         const float clip[] = {0, 0, 1e6f, 1e6f};
         engine::text_ctx initial;
         e->collect(hl_document_get_root(e->doc), clip, 0, 0, 0, 0, initial, false, false);

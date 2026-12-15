@@ -56,6 +56,15 @@ void browser_layout_image_stats(const struct browser_layout *layout,
 typedef void (*browser_layout_logger)(const char *format, ...);
 void browser_layout_set_logger(browser_layout_logger logger);
 
+/* A12: загрузка вложенного документа <iframe>. document — базовый URL
+ * родителя, href — src (абсолютный или относительный). Возвращает malloc'ом
+ * тело (UTF-8, освобождает вызывающий), *size — его длину, final_url —
+ * конечный URL после редиректов, *status — HTTP-код (0, если не дошли).
+ * NULL — документ не загружен. */
+typedef char *(*browser_frame_loader)(const char *document, const char *href, size_t *size,
+                                      char *final_url, size_t final_url_capacity, long *status);
+void browser_layout_set_frame_loader(browser_frame_loader loader);
+
 /* A4: геометрия для JS getBoundingClientRect. Обходит дерево раскладки и для
  * элементов с атрибутом data-xbw-node отдаёт border-box в CSS-пикселях
  * документа (начало координат — левый верхний угол страницы). */

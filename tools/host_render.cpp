@@ -78,6 +78,55 @@ static std::string fetch(const char *url, std::string *effective = nullptr)
     return result;
 }
 
+/* A12: загрузчик вложенного документа <iframe> для хоста. */
+static char *load_frame(const char *document, const char *href, size_t *size,
+                        char *final_url, size_t final_capacity, long *status)
+{
+    *size = 0;
+    if (status)
+        *status = 0;
+    if (final_url && final_capacity)
+        final_url[0] = 0;
+    char url[2048];
+    if (resolve_page_link(document, href, url, sizeof(url)))
+        return nullptr;
+    CURL *request = curl_easy_init();
+    if (!request)
+        return nullptr;
+    std::string result;
+    curl_easy_setopt(request, CURLOPT_URL, url);
+    curl_easy_setopt(request, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(request, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(request, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(request, CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(request, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(request, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(request, CURLOPT_WRITEFUNCTION, receive);
+    curl_easy_setopt(request, CURLOPT_WRITEDATA, &result);
+    curl_easy_setopt(request, CURLOPT_USERAGENT, "TrickWeb360-host/1.0");
+    long code = 0;
+    if (curl_easy_perform(request) != CURLE_OK ||
+        curl_easy_getinfo(request, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK || code != 200) {
+        if (status)
+            *status = code;
+        curl_easy_cleanup(request);
+        return nullptr;
+    }
+    if (status)
+        *status = code;
+    char *final_ptr = nullptr;
+    if (curl_easy_getinfo(request, CURLINFO_EFFECTIVE_URL, &final_ptr) == CURLE_OK &&
+        final_ptr && final_url && final_capacity)
+        snprintf(final_url, final_capacity, "%s", final_ptr);
+    curl_easy_cleanup(request);
+    char *copy = static_cast<char *>(malloc(result.size() + 1));
+    if (!copy)
+        return nullptr;
+    memcpy(copy, result.c_str(), result.size() + 1);
+    *size = result.size();
+    return copy;
+}
+
 static char *load_resource(const char *base, const char *href, size_t *length)
 {
     *length = 0;
@@ -136,6 +185,7 @@ int main(int argc, char **argv)
     unsigned height = argc > 5 ? (unsigned)atoi(argv[5]) : 720u;
 
     browser_layout_set_logger(xsdk_log_write);
+    browser_layout_set_frame_loader(load_frame);
     struct browser_image image = {0};
     struct browser_layout *layout = browser_layout_open_viewport(
         html.data(), html.size(), base.c_str(), load_resource, load_resource, (int)width, (int)height, &image);

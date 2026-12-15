@@ -1926,6 +1926,59 @@ char *fetch_layout_resource(const char *document, const char *href, const char *
     return fetch_resource(document, href, ca_file, size, image ? RESOURCE_IMAGE : RESOURCE_STYLE, timeout_ms);
 }
 
+/* A12: документ вложенного <iframe> — обычная HTTP(S)-страница (HTML), а не
+ * CSS/картинка: без MIME-фильтра ресурсов, зато с конечным URL и статусом для
+ * строки iframe: …; таймаут — тот же, что у ресурсов раскладки. */
+char *fetch_layout_frame(const char *document, const char *href, const char *ca_file,
+                         size_t *size, char *final_url, size_t final_capacity,
+                         long *status_out, long timeout_ms)
+{
+    char url[BROWSER_URL_BYTES], error[256];
+    struct page frame;
+    *size = 0;
+    if (final_url && final_capacity)
+        final_url[0] = 0;
+    if (status_out)
+        *status_out = 0;
+    if (resolve_page_link(document, href, url, sizeof(url)))
+        return NULL;
+    if (timeout_ms < 0 || block_contains(url))
+        return NULL;
+    if (fetch_request(url, ca_file, document, REQUEST_PAGE, NULL, &frame, error, sizeof(error),
+                      NULL, NULL, 0, timeout_ms) != CURLE_OK)
+        return NULL;
+    if (status_out)
+        *status_out = frame.status;
+    if (final_url && final_capacity)
+        snprintf(final_url, final_capacity, "%s",
+                 frame.effective_url[0] ? frame.effective_url : url);
+    if (frame.status != 200 || !frame.body || !frame.size) {
+        free_page(&frame);
+        return NULL;
+    }
+    const char *mime = frame.media_type;
+    const bool html = !mime[0] || !strncasecmp(mime, "text/html", 9) ||
+                      !strcasecmp(mime, "application/xhtml+xml") || !strcasecmp(mime, "text/plain");
+    if (!html) {
+        free_page(&frame);
+        return NULL;
+    }
+    size_t converted = 0;
+    char charset[32] = "";
+    char *utf8 = charset_convert_to_utf8(frame.body, frame.size, frame.media_type,
+                                         &converted, charset, sizeof(charset));
+    if (utf8) {
+        free(frame.body);
+        frame.body = utf8;
+        frame.size = converted;
+    }
+    *size = frame.size;
+    char *body = frame.body;
+    frame.body = NULL;
+    free_page(&frame);
+    return body;
+}
+
 char *fetch_stylesheet(const char *document, const char *href, const char *ca_file, size_t *size)
 {
     return fetch_resource(document, href, ca_file, size, RESOURCE_STYLE, 0);

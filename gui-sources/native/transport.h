@@ -71,6 +71,11 @@ int browser_form_url(const char *document, const char *base, const struct browse
                      const char *value, char *url, size_t capacity);
 char *fetch_layout_resource(const char *document, const char *href, const char *ca_file,
                             size_t *size, bool image, long timeout_ms);
+/* A12: документ вложенного <iframe> — HTML без MIME-фильтра CSS/картинки;
+   возвращает тело (UTF-8), конечный URL и HTTP-статус. */
+char *fetch_layout_frame(const char *document, const char *href, const char *ca_file,
+                         size_t *size, char *final_url, size_t final_capacity,
+                         long *status_out, long timeout_ms);
 char *fetch_stylesheet(const char *document, const char *href, const char *ca_file, size_t *size);
 char *fetch_module_source(const char *document, const char *url, const char *ca_file,
                           size_t *size, long timeout_ms, char *final_url, size_t final_capacity);
