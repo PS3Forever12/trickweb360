@@ -138,9 +138,9 @@ GitHub Release v1.0.0 создан через GitHub API (токен перед�
 - ассеты релиза (загружены, state=uploaded):
   `default.xex` (11 096 064 Б),
   `default.xex.sha256` (78 Б),
-  `trickweb360-src-20261231.tar.gz` (7 267 491 Б),
-  `trickweb360-src-20261231.tar.gz.sha256` (98 Б); sha256 архива —
-  `ae239deab5dbff0fade3a37c167d72932e6d9667edc143b30ed7f795ed107a97`;
+  `trickweb360-src-20261231.tar.gz` (7 270 678 Б),
+  `trickweb360-src-20261231.tar.gz.sha256` (98 Б) — sha256 архива лежит
+  в `.sha256` рядом с архивом и в ассетах релиза;
 - тексты и команда публикации — `BUILD.md` п. 7, `RELEASE-NOTES-v1.0.0.md`.
 
 ## 8. Черновик поста
