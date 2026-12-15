@@ -100,6 +100,15 @@ struct script_run {
     struct script_timer timers[TIMER_CAPACITY];
 };
 
+/* A5: отложенная нативная отправка формы из JS и method/action последней
+ * отправки (нужны и при preventDefault, когда форма не собирается). */
+static struct form_submission pending_submission;
+static bool pending_submission_ready;
+static char script_form_action[BROWSER_URL_BYTES];
+static bool script_form_post;
+static bool script_form_blocked;
+static bool pending_timer_announced;
+
 union allocation {
     size_t size;
     max_align_t alignment;
@@ -265,6 +274,8 @@ static lxb_dom_element_t *lookup(struct script_run *run, const char *name, size_
         lxb_css_memory_destroy(memory, true);
     return match;
 }
+
+static void script_note_form_submit(struct script_run *run, lxb_dom_node_t *form, lxb_dom_node_t *submitter);
 
 #include "page_dom.inc"
 
@@ -1042,6 +1053,11 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
     }
     JS_FreeValue(ctx, ready);
     dom_log_stats(ctx, run);
+    if (pending_submission_ready) {
+        form_submission_free(&pending_submission);
+        pending_submission_ready = false;
+        pending_timer_announced = false;
+    }
     script_fetch_close(run->fetch);
     clear_all_timers(run);
     JS_FreeContext(ctx);
@@ -1217,6 +1233,83 @@ bool browser_script_form_changed(struct script_run *run, const char *id)
     return dispatch_event(run, event_target(run, id), true, NULL);
 }
 
+const char *browser_script_form_action(void)
+{
+    return script_form_action;
+}
+
+bool browser_script_form_post(void)
+{
+    return script_form_post;
+}
+
+bool browser_script_has_pending_submission(void)
+{
+    return pending_submission_ready;
+}
+
+bool browser_script_take_blocked_submit(void)
+{
+    const bool blocked = script_form_blocked;
+    script_form_blocked = false;
+    pending_timer_announced = false;
+    return blocked;
+}
+
+bool browser_script_take_pending_submission(struct form_submission *out)
+{
+    if (!pending_submission_ready || !out)
+        return false;
+    *out = pending_submission;
+    pending_submission = (struct form_submission){0};
+    pending_submission_ready = false;
+    pending_timer_announced = false;
+    return true;
+}
+
+static void script_attr_copy(lxb_dom_node_t *node, const char *name, char *out, size_t capacity)
+{
+    out[0] = 0;
+    if (!node)
+        return;
+    size_t length = 0;
+    const lxb_char_t *value = dom_attr(node, name, &length);
+    if (!value || !length || length >= capacity)
+        return;
+    memcpy(out, value, length);
+    out[length] = 0;
+}
+
+/* A5: запомнить method/action формы до событий — нужно и при preventDefault. */
+static void script_note_form_submit(struct script_run *run, lxb_dom_node_t *form, lxb_dom_node_t *submitter)
+{
+    script_form_action[0] = 0;
+    script_form_post = false;
+    if (!run || !form)
+        return;
+    char method[16] = "", action[BROWSER_URL_BYTES] = "";
+    if (submitter)
+        script_attr_copy(submitter, "formmethod", method, sizeof(method));
+    if (!method[0])
+        script_attr_copy(form, "method", method, sizeof(method));
+    script_form_post = !strcasecmp(method, "post");
+    if (submitter)
+        script_attr_copy(submitter, "formaction", action, sizeof(action));
+    if (!action[0])
+        script_attr_copy(form, "action", action, sizeof(action));
+    const char *document = run->address[0] ? run->address : run->module_base;
+    if (!document[0]) {
+        snprintf(script_form_action, sizeof(script_form_action), "%s", action);
+        return;
+    }
+    if (!action[0]) {
+        snprintf(script_form_action, sizeof(script_form_action), "%s", document);
+        return;
+    }
+    if (resolve_page_link(document, action, script_form_action, sizeof(script_form_action)))
+        snprintf(script_form_action, sizeof(script_form_action), "%s", action);
+}
+
 bool browser_script_submit(struct script_run *run, lxb_dom_node_t *form,
                            lxb_dom_node_t *submitter, bool *canceled, bool *missing_required)
 {
@@ -1225,6 +1318,7 @@ bool browser_script_submit(struct script_run *run, lxb_dom_node_t *form,
     *missing_required = false;
     if (!form)
         return false;
+    script_note_form_submit(run, form, submitter);
     const bool skip = form_skips_validation(form, submitter);
     if (!run) {
         *missing_required = !skip && form_required_missing(form, submitter);
@@ -1252,6 +1346,10 @@ bool browser_script_timer_due(const struct script_run *run)
 {
     if (!run)
         return false;
+    if ((pending_submission_ready || script_form_blocked) && !pending_timer_announced) {
+        pending_timer_announced = true;
+        return true;
+    }
     if (run->load_pending || script_fetch_ready(run->fetch) || JS_IsJobPending(run->runtime))
         return true;
     const uint64_t now = now_ms();
@@ -1334,6 +1432,11 @@ void browser_script_close(struct script_run *run)
         return;
     JS_UpdateStackTop(run->runtime);
     dom_log_stats(run->context, run);
+    if (pending_submission_ready) {
+        form_submission_free(&pending_submission);
+        pending_submission_ready = false;
+        pending_timer_announced = false;
+    }
     script_fetch_close(run->fetch);
     clear_all_timers(run);
     JS_FreeValue(run->context, run->dispatch);

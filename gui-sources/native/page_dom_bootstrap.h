@@ -381,6 +381,15 @@
     "return new Proxy(list,{get:(target,name)=>name in target?target[name]:typeof name==='string'?namedItem(name)??undefined:undefined});\n" \
     "}},\n" \
     "submit:{value:()=>tree(19,key)},\n" \
+    "requestSubmit:{value:submitter=>{\n" \
+    "if(submitter!==undefined&&submitter!==null&&!keys.has(submitter))\n" \
+    "throw new TypeError('Expected a form control');\n" \
+    "if(!obj.reportValidity()){tree(23,key,submitter?keys.get(submitter):null);return;}\n" \
+    "const event=new Event('submit',{bubbles:true,cancelable:true});\n" \
+    "if(submitter)event.submitter=submitter;\n" \
+    "if(!dispatch(eventPath(obj),event,true)){tree(23,key,submitter?keys.get(submitter):null);return;}\n" \
+    "tree(19,key,submitter?keys.get(submitter):null);\n" \
+    "}},\n" \
     "reset:{value:()=>{if(dispatch(eventPath(obj),new Event('reset',{bubbles:true,cancelable:true})))tree(20,key);}}\n" \
     "});\n" \
     "Object.defineProperties(obj,{\n" \

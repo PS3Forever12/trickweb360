@@ -21,6 +21,14 @@ unsigned browser_script_watchdogs(void);
  * документа) для element.getBoundingClientRect. scroll_y — прокрутка окна. */
 void browser_script_rects_begin(float scroll_y);
 void browser_script_rect_add(const char *serial, float x, float y, float w, float h);
+/* A5: формы — method/action последней отправки (для лога при preventDefault)
+ * и отложенная нативная отправка из JS (form.submit / form.requestSubmit). */
+struct form_submission;
+const char *browser_script_form_action(void);
+bool browser_script_form_post(void);
+bool browser_script_has_pending_submission(void);
+bool browser_script_take_pending_submission(struct form_submission *out);
+bool browser_script_take_blocked_submit(void);
 bool browser_script_tick(struct script_run *run);
 void browser_script_close(struct script_run *run);
 #endif

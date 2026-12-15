@@ -662,6 +662,31 @@ static bool js_host_in_whitelist(const char *url)
     return match;
 }
 
+#ifdef XB360_LAYOUT_HTMLAYOUT
+static void form_action_without_query(const char *url, char *out, size_t capacity)
+{
+    if (!out || !capacity)
+        return;
+    out[0] = 0;
+    if (!url)
+        return;
+    size_t length = strcspn(url, "?#");
+    if (length >= capacity)
+        length = capacity - 1;
+    memcpy(out, url, length);
+    out[length] = 0;
+}
+
+/* A5: строки формы — новые, в конец журнала. */
+static void log_form_submit(bool post, const char *action, bool prevented)
+{
+    char clean[BROWSER_URL_BYTES];
+    form_action_without_query(action, clean, sizeof(clean));
+    xsdk_log_write("form: submit method=%s action=%s prevented=%d",
+                   post ? "POST" : "GET", clean, prevented ? 1 : 0);
+}
+#endif
+
 static void *navigate(void *context)
 {
     struct navigation *nav = context;
@@ -692,6 +717,17 @@ static void *navigate(void *context)
                                                  &nav->missing_required);
         nav->live_submitter[0] = 0;
         const char prefix[] = "site:js:";
+#ifdef XB360_LEXBOR
+        {
+            const char *live_action = browser_script_form_action();
+            const bool have_action = live_action && live_action[0];
+            log_form_submit(have_action ? browser_script_form_post() :
+                                           (prepared && nav->pending_form.post),
+                            have_action ? live_action :
+                                          (prepared ? nav->pending_form.url : ""),
+                            !prepared);
+        }
+#endif
         if (!prepared || strlen(nav->pending_form.url) + sizeof(prefix) > sizeof(nav->url)) {
             if (changed)
                 snapshot_layout(nav, nav->effective_url, true);
@@ -704,8 +740,8 @@ static void *navigate(void *context)
         snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, nav->pending_form.url);
         xsdk_log_write("input: submitting live form method=%s", nav->pending_form.post ? "POST" : "GET");
     }
-    const bool native_form = nav->pending_form.fields != NULL;
-    const bool native_post = nav->pending_form.post;
+    bool native_form = nav->pending_form.fields != NULL;
+    bool native_post = nav->pending_form.post;
 #else
     const bool native_form = false;
     const bool native_post = false;
@@ -735,6 +771,27 @@ static void *navigate(void *context)
                 if (snapshot_layout(nav, external ? nav->effective_url : nav->url, external))
                     xsdk_log_write("Live DOM: %s repainted the current document", form_change ? "form change" : timer ? "timer" : "click");
             }
+#ifdef XB360_LEXBOR
+            struct form_submission js_form;
+            if (browser_script_take_blocked_submit()) {
+                log_form_submit(browser_script_form_post(), browser_script_form_action(), true);
+                goto done;
+            }
+            if (browser_script_take_pending_submission(&js_form)) {
+                if (strlen(js_form.url) + sizeof(prefix) <= sizeof(nav->url)) {
+                    const bool js_post = js_form.post;
+                    nav->pending_form = js_form;
+                    native_form = nav->pending_form.fields != NULL;
+                    native_post = nav->pending_form.post;
+                    snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, js_form.url);
+                    const char *js_action = browser_script_form_action();
+                    log_form_submit(js_post, js_action && js_action[0] ? js_action : nav->pending_form.url, false);
+                } else {
+                    form_submission_free(&js_form);
+                    goto done;
+                }
+            } else
+#endif
             goto done;
         }
     }
@@ -1127,6 +1184,11 @@ static void *navigate(void *context)
                        page.content_encoding[0] ? page.content_encoding : "identity");
         memcpy(nav->effective_url, page.effective_url, sizeof(nav->effective_url));
         nav->status = page.status;
+#ifdef XB360_LAYOUT_HTMLAYOUT
+        if (native_form)
+            xsdk_log_write("form: response status=%ld redirect=%s", page.status,
+                           page.effective_url[0] ? page.effective_url : address);
+#endif
 #ifdef XB360_LEXBOR
         if (((page.status == 401 || page.status == 403) && page_is_js_gate(&page)) ||
             page.status == 202 || page.status == 429 || page.status == 503) {
@@ -2787,6 +2849,7 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
                                                                nav->links.base_href, &form) &&
                                     strlen(prefix) + strlen(form.url) < sizeof(nav->url)) {
                                     nav->pending_form = form;
+                                    log_form_submit(form.post, form.url, false);
                                     snprintf(nav->url, sizeof(nav->url), "%s%s", prefix, form.url);
                                     xsdk_log_write("input: submitting form method=%s", form.post ? "POST" : "GET");
                                     submit = true;

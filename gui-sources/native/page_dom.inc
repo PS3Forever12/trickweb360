@@ -402,7 +402,8 @@ static JSValue dom_inner_html(JSContext *ctx, struct script_run *run, lxb_dom_no
 enum tree_operation { TREE_FIND, TREE_ELEMENT, TREE_TEXT, TREE_PARENT, TREE_CHILDREN,
                       TREE_INSERT, TREE_REMOVE, TREE_TAG, TREE_QUERY, TREE_ROOT, TREE_HTML, TREE_CLONE, TREE_MATCH,
                       TREE_WRITE, TREE_LOCATION, TREE_DIALOG, TREE_FRAGMENT, TREE_ADJACENT,
-                      TREE_FORM_ELEMENTS, TREE_SUBMIT, TREE_RESET, TREE_CHECKED, TREE_RECT };
+                      TREE_FORM_ELEMENTS, TREE_SUBMIT, TREE_RESET, TREE_CHECKED, TREE_RECT,
+                      TREE_SUBMIT_BLOCKED };
 
 static lxb_dom_node_t *dom_next_in(lxb_dom_node_t *node, lxb_dom_node_t *root)
 {
@@ -544,18 +545,34 @@ static bool dom_restore_control(struct script_run *run, lxb_dom_node_t *node)
     return true;
 }
 
-static JSValue dom_form(JSContext *ctx, struct script_run *run, lxb_dom_node_t *form, int op)
+static JSValue dom_form(JSContext *ctx, struct script_run *run, lxb_dom_node_t *form, int op,
+                        int argc, JSValueConst *argv)
 {
     if (form->local_name != LXB_TAG_FORM)
         return JS_ThrowTypeError(ctx, "Expected form");
     lxb_dom_node_t *root = form;
     while (root->parent)
         root = root->parent;
+    if (op == TREE_SUBMIT_BLOCKED) {
+        lxb_dom_node_t *blocked_submitter = argc >= 3 && !JS_IsNull(argv[2]) ?
+            dom_argument(ctx, run, argv[2]) : NULL;
+        script_note_form_submit(run, form, blocked_submitter);
+        script_form_blocked = true;
+        pending_timer_announced = false;
+        return JS_UNDEFINED;
+    }
     if (op == TREE_SUBMIT) {
-        struct form_submission submission;
-        if (!form_submission_prepare(form, NULL, run->address, run->module_base, &submission))
+        lxb_dom_node_t *submitter = argc >= 3 && !JS_IsNull(argv[2]) ?
+            dom_argument(ctx, run, argv[2]) : NULL;
+        if (pending_submission_ready) {
+            form_submission_free(&pending_submission);
+            pending_submission_ready = false;
+        }
+        script_note_form_submit(run, form, submitter);
+        if (!form_submission_prepare(form, submitter, run->address, run->module_base, &pending_submission))
             return JS_ThrowTypeError(ctx, "Cannot prepare form submission");
-        form_submission_free(&submission);
+        pending_submission_ready = true;
+        pending_timer_announced = false;
         return JS_UNDEFINED;
     }
     JSValue list = op == TREE_FORM_ELEMENTS ? JS_NewArray(ctx) : JS_UNDEFINED;
@@ -717,8 +734,9 @@ static JSValue dom_tree(JSContext *ctx, JSValueConst self, int argc, JSValueCons
         return JS_NULL;
     if (op == TREE_ADJACENT)
         return dom_adjacent(ctx, run, node, argc, argv);
-    if (op == TREE_FORM_ELEMENTS || op == TREE_SUBMIT || op == TREE_RESET)
-        return dom_form(ctx, run, node, op);
+    if (op == TREE_FORM_ELEMENTS || op == TREE_SUBMIT || op == TREE_RESET ||
+        op == TREE_SUBMIT_BLOCKED)
+        return dom_form(ctx, run, node, op, argc, argv);
     if (op == TREE_CHECKED && argc >= 3) {
         if (node->local_name != LXB_TAG_INPUT)
             return JS_UNDEFINED;
