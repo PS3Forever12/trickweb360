@@ -122,6 +122,53 @@ static void share_unlock(CURL *handle, curl_lock_data data, void *user)
  * список libcurl (CURLINFO_COOKIELIST, строки уже в формате Netscape) сами.
  * Общий CURLSH-lock не тронут: cookie_mutex остаётся в share_lock/share_unlock. */
 
+/* A7: прокси из settings.ini (строки proxy=, http_proxy=, https_proxy=). */
+static char settings_proxy[256];
+
+static void settings_load_proxy(void)
+{
+    settings_proxy[0] = 0;
+    static const char *const paths[] = { "game:/settings.ini", "hdd:/TrickWeb360/settings.ini" };
+    for (unsigned p = 0; p < 2 && !settings_proxy[0]; ++p) {
+        FILE *file = fopen(paths[p], "rb");
+        if (!file)
+            continue;
+        char line[256];
+        while (fgets(line, sizeof(line), file)) {
+            char *at = line;
+            while (*at == ' ' || *at == '\t')
+                ++at;
+            if (!*at || *at == '#' || *at == ';' || *at == '[')
+                continue;
+            char *eq = strchr(at, '=');
+            if (!eq)
+                continue;
+            *eq = 0;
+            char *key_end = eq;
+            while (key_end > at && (key_end[-1] == ' ' || key_end[-1] == '\t'))
+                --key_end;
+            *key_end = 0;
+            if (strcmp(at, "proxy") && strcmp(at, "http_proxy") && strcmp(at, "https_proxy"))
+                continue;
+            char *value = eq + 1;
+            while (*value == ' ' || *value == '\t' || *value == '"')
+                ++value;
+            char *end = value + strlen(value);
+            while (end > value && (end[-1] == '\n' || end[-1] == '\r' ||
+                                   end[-1] == ' ' || end[-1] == '\t' || end[-1] == '"'))
+                --end;
+            *end = 0;
+            if (value[0] && strlen(value) < sizeof(settings_proxy)) {
+                snprintf(settings_proxy, sizeof(settings_proxy), "%s", value);
+                timing_note("settings: proxy=%s", settings_proxy);
+                transport_flush_timings();
+                break;
+            }
+        }
+        fclose(file);
+    }
+}
+
 static char cookie_jar_path[128];
 static bool cookie_jar_ready;
 static CURL *cookie_jar_handle;
@@ -240,6 +287,7 @@ int transport_start(void)
         transport_stop();
         return 1;
     }
+    settings_load_proxy();
     cookie_jar_open();
     return 0;
 }
@@ -639,6 +687,8 @@ static CURLcode configure_easy(CURL *curl, const char *url, const char *ca_file,
     OPTION(CURLOPT_URL, url);
     if (ca_file)
         OPTION(CURLOPT_CAINFO, ca_file);
+    if (settings_proxy[0])
+        OPTION(CURLOPT_PROXY, settings_proxy);
     OPTION(CURLOPT_PROTOCOLS_STR, kind == REQUEST_CA ? "https" : "http,https");
     OPTION(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
     OPTION(CURLOPT_FOLLOWLOCATION, 1L);
@@ -961,7 +1011,7 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
         /* Один CSS современного сайта легко весит больше 256 КБ (Vite/webpack-бандлы),
          * а картинка-герой — больше 1 МБ.  Обрезка превращала страницу в огрызок. */
         .limit = kind == REQUEST_CSS ? 2 * 1024 * 1024 : kind == REQUEST_IMAGE ? 4 * 1024 * 1024 :
-                 resource ? 256 * 1024 : (request && request->script_origin) ? 512 * 1024 : MAX_BODY,
+                 resource ? 256 * 1024 : (request && request->script_origin) ? 4 * 1024 * 1024 : MAX_BODY,
         .allow_video_file = kind == REQUEST_BROWSER, .downloaded = downloaded};
     struct curl_slist *headers = NULL;
     curl_mime *mime = NULL;
@@ -978,8 +1028,11 @@ static CURLcode fetch_request(const char *url, const char *ca_file, const char *
     }
     if (status == CURLE_OK && request && request->script_origin &&
         (request->credentials == WEB_CREDENTIALS_OMIT ||
-         (cross_origin && request->credentials != WEB_CREDENTIALS_INCLUDE)))
+         (cross_origin && request->credentials != WEB_CREDENTIALS_INCLUDE))) {
         status = curl_easy_setopt(curl, CURLOPT_SHARE, NULL);
+        if (status == CURLE_OK)
+            status = curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+    }
     if (status == CURLE_OK && cross_origin) {
         char line[sizeof(origin) + 10];
         if (!serialize_origin(request->script_origin, origin, sizeof(origin))) {

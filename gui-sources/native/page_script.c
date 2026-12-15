@@ -684,6 +684,35 @@ static JSModuleDef *load_module(JSContext *ctx, const char *name, void *opaque)
     return status < 0 ? NULL : definition;
 }
 
+/* A7: console.log/warn/... -> строка js: console <text> в журнале. */
+static JSValue script_console_log(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv)
+{
+    (void)self;
+    char line[512];
+    size_t used = 0;
+    for (int i = 0; i < argc; ++i) {
+        if (i && used + 1 < sizeof(line))
+            line[used++] = ' ';
+        size_t length = 0;
+        const char *text = JS_ToCStringLen(ctx, &length, argv[i]);
+        if (!text)
+            return JS_EXCEPTION;
+        if (used + 1 < sizeof(line)) {
+            const size_t take = length < sizeof(line) - 1 - used ? length : sizeof(line) - 1 - used;
+            memcpy(line + used, text, take);
+            used += take;
+        }
+        JS_FreeCString(ctx, text);
+    }
+    line[used] = 0;
+#ifdef __XSDK__
+    xsdk_log_write("js: console %s", line);
+#else
+    printf("js: console %s\n", line);
+#endif
+    return JS_UNDEFINED;
+}
+
 struct script_metrics {
     size_t scripts, ran;
     bool mutated;
@@ -878,13 +907,14 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
                       JS_NewCFunctionMagic(ctx, schedule_timer, "requestAnimationFrame", 1, JS_CFUNC_generic_magic, 2));
     JS_SetPropertyStr(ctx, global, "cancelAnimationFrame", JS_NewCFunction(ctx, clear_timer, "cancelAnimationFrame", 1));
     JS_SetPropertyStr(ctx, global, "__tree", JS_NewCFunction(ctx, dom_tree, "__tree", 4));
+    JS_SetPropertyStr(ctx, global, "__twLog", JS_NewCFunction(ctx, script_console_log, "__twLog", 4));
     JS_FreeValue(ctx, global);
 
     static const char setup[] =
         "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle,getAttr,setAttr,removeAttr,value,setValue,validate,tree){"
         "  if(typeof console==='undefined'){"
-        "    globalThis.console={log:function(){},warn:function(){},error:function(){},"
-        "      info:function(){},debug:function(){},trace:function(){}};"
+        "    const __emit=function(){if(typeof globalThis.__twLog==='function')globalThis.__twLog.apply(null,arguments);};"
+        "    globalThis.console={log:__emit,warn:__emit,error:__emit,info:__emit,debug:__emit,trace:__emit};"
         "  }"
         PAGE_DOM_BOOTSTRAP
         "  function declarations(css){"

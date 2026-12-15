@@ -3,20 +3,51 @@
 #include "transport.h"
 
 #include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef __XSDK__
+#include <xsdk/log.h>
+#endif
 
 /* Bound completed response buffers to 8 MiB across documents. */
-enum { FETCH_LIMIT = 16, POST_LIMIT = 256 * 1024 };
+enum { FETCH_LIMIT = 16, POST_LIMIT = 256 * 1024, FETCH_WORKERS = 4 };
+
+/* A7: новый префикс fetch: в логе. */
+static void fetch_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void fetch_log(const char *format, ...)
+{
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+#ifdef __XSDK__
+    xsdk_log_write("%s", line);
+#else
+    printf("%s\n", line);
+#endif
+}
+
+static unsigned long long fetch_now_ms(void)
+{
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0)
+        return 0;
+    return (unsigned long long)time.tv_sec * 1000 + (unsigned long long)time.tv_nsec / 1000000;
+}
 
 struct request {
     struct request *next;
-    char url[512], document[512];
+    char url[512], document[512], method[8];
     char *ca_file, *body, *headers;
     size_t body_size;
     bool post, done, abandoned, failed;
     atomic_bool canceled;
     enum web_request_credentials credentials;
+    unsigned long long started_ms, elapsed_ms;
     struct page page;
 };
 
@@ -35,7 +66,8 @@ struct script_fetch {
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t available = PTHREAD_COND_INITIALIZER;
-static pthread_t worker;
+static pthread_t workers[FETCH_WORKERS];
+static unsigned workers_started;
 static struct request *head, *tail;
 static unsigned outstanding;
 static bool started, stopping;
@@ -71,8 +103,10 @@ static void *network_loop(void *unused)
                 .script_origin = job->document, .body = job->body, .body_size = job->body_size,
                 .headers = job->headers, .cancel = &job->canceled, .credentials = job->credentials
             };
+            job->started_ms = fetch_now_ms();
             job->failed = transport_web_request(job->url, job->ca_file, &request,
                                                 &job->page, error, sizeof(error)) != 0;
+            job->elapsed_ms = fetch_now_ms() - job->started_ms;
         }
         pthread_mutex_lock(&lock);
         job->done = true;
@@ -88,8 +122,12 @@ static void *network_loop(void *unused)
 static bool enqueue(struct request *job)
 {
     pthread_mutex_lock(&lock);
-    if (!started && !stopping)
-        started = pthread_create(&worker, NULL, network_loop, NULL) == 0;
+    if (!started && !stopping) {
+        for (unsigned i = 0; i < FETCH_WORKERS; ++i)
+            if (pthread_create(&workers[workers_started], NULL, network_loop, NULL) == 0)
+                ++workers_started;
+        started = workers_started > 0;
+    }
     bool accepted = started && !stopping && outstanding < FETCH_LIMIT;
     if (accepted) {
         if (tail)
@@ -98,7 +136,7 @@ static bool enqueue(struct request *job)
             head = job;
         tail = job;
         ++outstanding;
-        pthread_cond_signal(&available);
+        pthread_cond_broadcast(&available);
     }
     pthread_mutex_unlock(&lock);
     return accepted;
@@ -121,21 +159,23 @@ void script_fetch_shutdown(void)
 {
     pthread_mutex_lock(&lock);
     stopping = true;
-    const bool join = started;
-    pthread_cond_signal(&available);
+    const unsigned join = workers_started;
+    pthread_cond_broadcast(&available);
     pthread_mutex_unlock(&lock);
-    if (join)
-        pthread_join(worker, NULL);
+    for (unsigned i = 0; i < join; ++i)
+        pthread_join(workers[i], NULL);
     pthread_mutex_lock(&lock);
     started = stopping = false;
+    workers_started = 0;
     pthread_mutex_unlock(&lock);
 }
 
-static void abort_slot(JSContext *ctx, struct slot *slot)
+static void abort_slot(JSContext *ctx, struct slot *slot, const char *reason)
 {
     struct request *job = slot->job;
     slot->job = NULL;
     abandon(job);
+    fetch_log("fetch: abort reason=%s", reason);
     JSValue error = JS_NewError(ctx);
     if (!JS_IsException(error)) {
         JS_SetPropertyStr(ctx, error, "name", JS_NewString(ctx, "AbortError"));
@@ -164,7 +204,7 @@ static JSValue cancel_request(JSContext *ctx, JSValueConst self, int argc,
         struct slot *slot = &state->slots[i];
         if (!slot->job || slot->ticket != ticket)
             continue;
-        abort_slot(ctx, slot);
+        abort_slot(ctx, slot, "abort");
         break;
     }
     return JS_UNDEFINED;
@@ -195,7 +235,10 @@ static JSValue start_request(JSContext *ctx, JSValueConst self, int argc,
         return JS_EXCEPTION;
     }
     job->post = strcmp(method, "POST") == 0;
-    bool valid = !memchr(input, 0, input_size) && (job->post || !strcmp(method, "GET")) &&
+    const bool method_ok = job->post || strcmp(method, "GET") == 0;
+    if (method_ok)
+        snprintf(job->method, sizeof(job->method), "%s", method);
+    bool valid = method_ok && !memchr(input, 0, input_size) &&
                  !resolve_page_link(state->document, input, job->url, sizeof(job->url));
     JS_FreeCString(ctx, input);
     JS_FreeCString(ctx, method);
@@ -329,6 +372,10 @@ void script_fetch_poll(struct script_fetch *state)
         JSValue resolve = slot->callbacks[0], reject = slot->callbacks[1];
         slot->job = NULL;
         bool failed = job->failed;
+        fetch_log("fetch: url=%s method=%s status=%ld bytes=%zu ms=%llu",
+                  job->url, job->method[0] ? job->method : "GET",
+                  failed ? 0L : job->page.status, failed ? (size_t)0 : job->page.size,
+                  job->elapsed_ms);
         JSValue value = failed ? JS_NewString(ctx, "Network request failed") : response_value(ctx, &job->page);
         if (JS_IsException(value)) {
             value = JS_GetException(ctx);
@@ -355,7 +402,7 @@ void script_fetch_close(struct script_fetch *state)
             continue;
         // A retiring document never runs callbacks again. Settle the
         // promises and detach the jobs before destroying its runtime.
-        abort_slot(state->ctx, slot);
+        abort_slot(state->ctx, slot, "navigation");
     }
     free(state->document);
     free(state->ca_file);
