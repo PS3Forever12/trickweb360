@@ -2,6 +2,7 @@
 #include "page_script.h"
 #include "page_dom_bootstrap.h"
 #include "form_submission.h"
+#include "storage.h"
 #include "fetch.h"
 #include "fetch_bootstrap.h"
 #include "certificates.h"
@@ -93,6 +94,7 @@ struct script_run {
     JSContext *context;
     JSValue dispatch;
     struct script_fetch *fetch;
+    struct browser_storage *storage, *session_storage;
     bool changed;
     bool validation_hint;
     bool validating;
@@ -713,6 +715,91 @@ static JSValue script_console_log(JSContext *ctx, JSValueConst self, int argc, J
     return JS_UNDEFINED;
 }
 
+/* A8: localStorage/sessionStorage -> storage.c. kind 0 — локальное,
+ * kind 1 — сессионное; младшие биты magic — операция. */
+enum { STORAGE_API_LENGTH, STORAGE_API_KEY, STORAGE_API_GET, STORAGE_API_SET,
+       STORAGE_API_REMOVE, STORAGE_API_CLEAR, STORAGE_API_STRIDE = 16 };
+
+static JSValue storage_api_call(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int magic)
+{
+    (void)self;
+    struct script_run *run = JS_GetContextOpaque(ctx);
+    struct browser_storage *storage = magic >= STORAGE_API_STRIDE ?
+        (run ? run->session_storage : NULL) : (run ? run->storage : NULL);
+    const int operation = magic % STORAGE_API_STRIDE;
+    if (!storage && operation != STORAGE_API_SET)
+        return operation == STORAGE_API_LENGTH ? JS_NewInt32(ctx, 0) : JS_NULL;
+    switch (operation) {
+    case STORAGE_API_LENGTH:
+        return JS_NewInt32(ctx, (int)browser_storage_count(storage));
+    case STORAGE_API_KEY: {
+        uint32_t index = 0;
+        if (!argc || JS_ToUint32(ctx, &index, argv[0]) < 0)
+            return JS_EXCEPTION;
+        const char *key = browser_storage_key(storage, index);
+        return key ? JS_NewString(ctx, key) : JS_NULL;
+    }
+    case STORAGE_API_GET: {
+        if (!argc)
+            return JS_NULL;
+        const char *key = JS_ToCString(ctx, argv[0]);
+        if (!key)
+            return JS_EXCEPTION;
+        const char *value = browser_storage_get(storage, key);
+        JS_FreeCString(ctx, key);
+        return value ? JS_NewString(ctx, value) : JS_NULL;
+    }
+    case STORAGE_API_SET: {
+        if (argc < 2)
+            return JS_NewInt32(ctx, 1);
+        const char *key = JS_ToCString(ctx, argv[0]);
+        if (!key)
+            return JS_EXCEPTION;
+        const char *value = JS_ToCString(ctx, argv[1]);
+        if (!value) {
+            JS_FreeCString(ctx, key);
+            return JS_EXCEPTION;
+        }
+        const int status = browser_storage_set(storage, key, value);
+        JS_FreeCString(ctx, key);
+        JS_FreeCString(ctx, value);
+        return JS_NewInt32(ctx, status);
+    }
+    case STORAGE_API_REMOVE: {
+        if (!argc)
+            return JS_UNDEFINED;
+        const char *key = JS_ToCString(ctx, argv[0]);
+        if (!key)
+            return JS_EXCEPTION;
+        browser_storage_remove(storage, key);
+        JS_FreeCString(ctx, key);
+        return JS_UNDEFINED;
+    }
+    case STORAGE_API_CLEAR:
+        browser_storage_clear(storage);
+        return JS_UNDEFINED;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue storage_api_new(JSContext *ctx, int kind)
+{
+    static const char *const names[] = { "length", "key", "get", "set", "remove", "clear" };
+    JSValue object = JS_NewObject(ctx);
+    if (JS_IsException(object))
+        return object;
+    for (int i = 0; i < (int)(sizeof(names) / sizeof(*names)); ++i) {
+        JSValue function = JS_NewCFunctionMagic(ctx, storage_api_call, names[i], i == 3 ? 2 : 1,
+                                                JS_CFUNC_generic_magic,
+                                                kind * STORAGE_API_STRIDE + i);
+        if (JS_IsException(function) || JS_SetPropertyStr(ctx, object, names[i], function) < 0) {
+            JS_FreeValue(ctx, object);
+            return JS_EXCEPTION;
+        }
+    }
+    return object;
+}
+
 struct script_metrics {
     size_t scripts, ran;
     bool mutated;
@@ -852,6 +939,10 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
     }
     run->document = doc;
     run->node_serial = serial;
+    /* A8: локальное хранилище — только для живой страницы с адресом;
+     * предварительный прогон скриптов работает в памяти. */
+    run->storage = browser_storage_open(address, live && address && *address);
+    run->session_storage = browser_storage_open(address, false);
     dom_remember_controls(run, root);
     if (address)
         snprintf(run->address, sizeof(run->address), "%s", address);
@@ -908,10 +999,20 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
     JS_SetPropertyStr(ctx, global, "cancelAnimationFrame", JS_NewCFunction(ctx, clear_timer, "cancelAnimationFrame", 1));
     JS_SetPropertyStr(ctx, global, "__tree", JS_NewCFunction(ctx, dom_tree, "__tree", 4));
     JS_SetPropertyStr(ctx, global, "__twLog", JS_NewCFunction(ctx, script_console_log, "__twLog", 4));
+    JSValue local_storage_api = storage_api_new(ctx, 0);
+    if (JS_IsException(local_storage_api))
+        free_exception(ctx);
+    else
+        JS_SetPropertyStr(ctx, global, "__localStorage", local_storage_api);
+    JSValue session_storage_api = storage_api_new(ctx, 1);
+    if (JS_IsException(session_storage_api))
+        free_exception(ctx);
+    else
+        JS_SetPropertyStr(ctx, global, "__sessionStorage", session_storage_api);
     JS_FreeValue(ctx, global);
 
     static const char setup[] =
-        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle,getAttr,setAttr,removeAttr,value,setValue,validate,tree){"
+        "(function(has,text,setText,hidden,setHidden,getClass,setClass,nodeId,getStyle,setStyle,getAttr,setAttr,removeAttr,value,setValue,validate,tree,localStorageApi,sessionStorageApi){"
         "  if(typeof console==='undefined'){"
         "    const __emit=function(){if(typeof globalThis.__twLog==='function')globalThis.__twLog.apply(null,arguments);};"
         "    globalThis.console={log:__emit,warn:__emit,error:__emit,info:__emit,debug:__emit,trace:__emit};"
@@ -999,9 +1100,9 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
         "    globalThis[name]=(fn,delay,...args)=>schedule("
         "      typeof fn==='function'&&args.length?()=>fn.apply(globalThis,args):fn,delay);}"
         "  initializeDocument();"
-        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr','__value','__setValue','__validate','__tree'])delete globalThis[key];"
+        "  for(const key of ['__has','__text','__setText','__hidden','__setHidden','__class','__setClass','__nodeId','__style','__setStyle','__getAttr','__setAttr','__removeAttr','__value','__setValue','__validate','__tree','__localStorage','__sessionStorage'])delete globalThis[key];"
         "  return nativeEvent;"
-        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle,__getAttr,__setAttr,__removeAttr,__value,__setValue,__validate,__tree);";
+        "})(__has,__text,__setText,__hidden,__setHidden,__class,__setClass,__nodeId,__style,__setStyle,__getAttr,__setAttr,__removeAttr,__value,__setValue,__validate,__tree,__localStorage,__sessionStorage);";
     if (live) {
         run->fetch = script_fetch_open(ctx, address, browser_ca_file());
         if (run->fetch) {
@@ -1089,6 +1190,8 @@ static struct script_run *run_scripts_impl(lxb_html_document_t *document, browse
         pending_timer_announced = false;
     }
     script_fetch_close(run->fetch);
+    browser_storage_close(run->storage);
+    browser_storage_close(run->session_storage);
     clear_all_timers(run);
     JS_FreeContext(ctx);
     JS_FreeRuntime(runtime);
@@ -1468,6 +1571,8 @@ void browser_script_close(struct script_run *run)
         pending_timer_announced = false;
     }
     script_fetch_close(run->fetch);
+    browser_storage_close(run->storage);
+    browser_storage_close(run->session_storage);
     clear_all_timers(run);
     JS_FreeValue(run->context, run->dispatch);
     JS_FreeContext(run->context);

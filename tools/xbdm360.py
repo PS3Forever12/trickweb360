@@ -52,6 +52,10 @@ class Xbdm:
         except BaseException:
             self.socket.close()
             raise
+        # Wi-Fi приставки замирает на десятки секунд посреди 11-МБ sendfile:
+        # с таймаутом 8 с заливка обрывалась и файл оставался нужной длины,
+        # но с нулевым хвостом. Для команд после рукопожатия ждём дольше.
+        self.socket.settimeout(90)
 
     def __enter__(self):
         return self
@@ -109,6 +113,14 @@ class Xbdm:
             self.expect(200)
         except XbdmError as error:
             if "410" not in str(error):
+                raise
+
+    def delete(self, remote):
+        self.send('delete name="%s"' % console_path(remote))
+        try:
+            self.expect(200)
+        except XbdmError as error:
+            if "410" not in str(error):  # 410 — файла и так нет
                 raise
 
     def put(self, local, remote):
@@ -342,6 +354,10 @@ def main():
     p.add_argument("remote")
     p.add_argument("local")
 
+    p = sub.add_parser("rm")
+    p.add_argument("host")
+    p.add_argument("remote")
+
     p = sub.add_parser("run")
     p.add_argument("host")
     p.add_argument("remote")
@@ -387,6 +403,9 @@ def main():
         elif args.command == "get":
             size = console.get(args.remote, args.local)
             print("скачано %d Б -> %s" % (size, args.local))
+        elif args.command == "rm":
+            console.delete(args.remote)
+            print("удалено: %s" % args.remote)
         elif args.command == "run":
             console.run(args.remote)
             print("команда запуска отправлена (проверять по журналу)")

@@ -30,3 +30,16 @@ PNG совпал побайтово, но `styles` не упал на 5 % (310 �
 одно свойство меняет единицы миллисекунд; полный typed-массив оценивается в
 0,3–0,5 с и цель «styles+boxes ≤3,5 с» не закрывает. Код откатан, отчёт —
 `REPORT-A2-typed-style-2026-12-14.md`.
+
+## A7/A8 — прокси из settings.ini не применяется (15.12.2026)
+
+`settings_load_proxy()` читает `proxy=`/`http_proxy=`/`https_proxy=` из
+`settings.ini` и логирует `settings: proxy=<url>`, но libcurl в сборке собран с
+`CURL_DISABLE_PROXY=ON` (`CURL_DISABLE_PROXY:BOOL=ON` в CMakeCache). Вызов
+`CURLOPT_PROXY` завершается ошибкой
+`curl 48: CURLOPT_PROXY: An unknown option was passed in to libcurl` — запрос
+не выполняется. Проверено на консоли при попытке открыть
+`js:http://pspx.ru/a8-write` через локальный прокси: `settings: proxy=…`, затем
+`Network error: curl 48`. Исправление — пересобрать `curl-xenon` без
+`CURL_DISABLE_PROXY` (и перепроверить `proxy=` на консоли); до этого проверка
+origin `pspx.ru` через прокси невозможна.

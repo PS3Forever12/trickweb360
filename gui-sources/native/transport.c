@@ -3,6 +3,7 @@
 #include "renderer.h"
 #include "charset.h"
 #include "gate.h"
+#include "storage_device.h"
 
 #include <ctype.h>
 #ifdef XB360_VIDEO
@@ -128,8 +129,16 @@ static char settings_proxy[256];
 static void settings_load_proxy(void)
 {
     settings_proxy[0] = 0;
-    static const char *const paths[] = { "game:/settings.ini", "hdd:/TrickWeb360/settings.ini" };
-    for (unsigned p = 0; p < 2 && !settings_proxy[0]; ++p) {
+    /* A8: settings.ini лежит на выбранном накопителе; game: и HDD — запасные. */
+    char chosen[160] = {0};
+    const char *paths[3] = {0};
+    unsigned count = 0;
+    if (storage_device_path(chosen, sizeof(chosen), "settings.ini"))
+        paths[count++] = chosen;
+    if (count == 0 || strcmp(chosen, "game:/settings.ini"))
+        paths[count++] = "game:/settings.ini";
+    paths[count++] = "hdd:/TrickWeb360/settings.ini";
+    for (unsigned p = 0; p < count && !settings_proxy[0]; ++p) {
         FILE *file = fopen(paths[p], "rb");
         if (!file)
             continue;
@@ -204,12 +213,32 @@ static unsigned cookie_jar_count(const char *path, size_t *bytes_out)
     return entries;
 }
 
-/* Каталог HDD:\TrickWeb360 (fallback USB:\TrickWeb360) и загрузка старого jar. */
+/* Каталог данных на выбранном накопителе; HDD/USB — запасные. */
 static void cookie_jar_open(void)
 {
-    static const char *const dirs[2] = { "hdd:/TrickWeb360", "usb:/TrickWeb360" };
-    static const char *const files[2] = { "hdd:/TrickWeb360/cookies.txt", "usb:/TrickWeb360/cookies.txt" };
-    for (int i = 0; i < 2; ++i) {
+    char chosen_dir[160] = {0};
+    char chosen_file[192] = {0};
+    const char *dirs[3];
+    const char *files[3];
+    unsigned count = 0;
+    const char *data_dir = storage_device_data_dir();
+    if (data_dir && *data_dir) {
+        snprintf(chosen_dir, sizeof(chosen_dir), "%s", data_dir);
+        size_t length = strlen(chosen_dir);
+        while (length > 1 && chosen_dir[length - 1] == '/')
+            chosen_dir[--length] = 0;
+        snprintf(chosen_file, sizeof(chosen_file), "%scookies.txt", data_dir);
+        dirs[count] = chosen_dir;
+        files[count] = chosen_file;
+        ++count;
+    }
+    dirs[count] = "hdd:/TrickWeb360";
+    files[count] = "hdd:/TrickWeb360/cookies.txt";
+    ++count;
+    dirs[count] = "usb:/TrickWeb360";
+    files[count] = "usb:/TrickWeb360/cookies.txt";
+    ++count;
+    for (unsigned i = 0; i < count; ++i) {
         if (mkdir(dirs[i], 0777) != 0) {
             struct stat st;
             if (stat(dirs[i], &st) != 0 || !S_ISDIR(st.st_mode))

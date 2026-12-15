@@ -287,16 +287,14 @@
     "const name=String(value).toLowerCase();\n" \
     "return name?root.querySelectorAll(name==='*'?'*':cssIdent(name)):[];\n" \
     "}\n" \
-    "function memoryStorage(){\n" \
-    "const data=new Map();\n" \
+    "function nativeStorage(api){\n" \
     "return Object.freeze({\n" \
-    "get length(){return data.size;},\n" \
-    "key(i){return Array.from(data.keys())[Number(i)>>>0]??null;},\n" \
-    "getItem(k){return data.get(String(k))??null;},\n" \
-    "setItem(k,v){k=String(k);v=String(v);\n" \
-    "if(k.length>1024||v.length>16384||(!data.has(k)&&data.size>=64))throw new RangeError('Storage budget exceeded');\n" \
-    "data.set(k,v);},\n" \
-    "removeItem(k){data.delete(String(k));},clear(){data.clear();}\n" \
+    "get length(){return api.length();},\n" \
+    "key(i){const value=api.key(Number(i)>>>0);return value??null;},\n" \
+    "getItem(k){const value=api.get(String(k));return value??null;},\n" \
+    "setItem(k,v){const status=api.set(String(k),String(v));\n" \
+    "if(status===1){const error=new Error('Storage quota exceeded');error.name='QuotaExceededError';throw error;}},\n" \
+    "removeItem(k){api.remove(String(k));},clear(){api.clear();}\n" \
     "});\n" \
     "}\n" \
     "function installBrowserGlobals(){\n" \
@@ -315,7 +313,7 @@
     "state=value;\n" \
     "}\n" \
     "globalThis.history=Object.freeze({get state(){return state;},pushState:remember,replaceState:remember});\n" \
-    "globalThis.localStorage=memoryStorage();globalThis.sessionStorage=memoryStorage();\n" \
+    "globalThis.localStorage=nativeStorage(localStorageApi);globalThis.sessionStorage=nativeStorage(sessionStorageApi);\n" \
     "globalThis.alert=()=>{tree(15,0);};\n" \
     "globalThis.confirm=()=>{tree(15,1);return false;};\n" \
     "globalThis.prompt=()=>{tree(15,2);return null;};\n" \

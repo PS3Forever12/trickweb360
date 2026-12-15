@@ -1,5 +1,7 @@
 #include "ui/ui.h"
 #include "home_screen.h"
+#include "device_screen.h"
+#include "storage_device.h"
 #include "media_screen.h"
 #include "search_screen.h"
 #include "site_screen.h"
@@ -633,7 +635,13 @@ static bool js_host_in_whitelist(const char *url)
     host[used] = 0;
     if (!used)
         return false;
-    FILE *file = fopen("hdd:/TrickWeb360/js-whitelist.txt", "rb");
+    /* A8: белый список читается с выбранного накопителя, HDD — запасной. */
+    char whitelist[192] = {0};
+    FILE *file = NULL;
+    if (storage_device_path(whitelist, sizeof(whitelist), "js-whitelist.txt"))
+        file = fopen(whitelist, "rb");
+    if (!file)
+        file = fopen("hdd:/TrickWeb360/js-whitelist.txt", "rb");
     if (!file)
         return false;
     bool match = false;
@@ -1737,7 +1745,7 @@ enum panel { PAGE, MENU, LINKS, KEYBOARD, IMAGE_FULL };
 enum command { ADDRESS, PREVIOUS, FORWARD, RELOAD, HOME, OPEN_LINKS,
                NEW_TAB, CLOSE_TAB, ZOOM, DIAGNOSTICS, SEARCH_PAGE, DISPLAY_MODE,
                IMAGES_TOGGLE, PAGE_ZOOM, COMMAND_COUNT };
-enum app_screen { SCREEN_HOME, SCREEN_MEDIA_BROWSER, SCREEN_SEARCH, SCREEN_SITE, SCREEN_BROWSER };
+enum app_screen { SCREEN_DEVICE, SCREEN_HOME, SCREEN_MEDIA_BROWSER, SCREEN_SEARCH, SCREEN_SITE, SCREEN_BROWSER };
 
 static bool media_url(const char *url)
 {
@@ -2335,7 +2343,13 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
     bool pointer_aimed = false;
     index_page(&scroll, nav->result, columns);
     home_init();
-    home_activate();
+    if (storage_device_needs_prompt()) {
+        home_deactivate();
+        device_screen_activate();
+        screen = SCREEN_DEVICE;
+    } else {
+        home_activate();
+    }
 
     /* Test50: no page loads until the user picks a home item. */
 
@@ -2376,6 +2390,10 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
         }
     }
     uint64_t auto_exit_at = 0;
+    /* Экран выбора накопителя не открывает страницу, поэтому таймер приёмки
+     * для него запускается сразу: иначе титул на этом экране не закрыть по сети. */
+    if (auto_exit_seconds && screen == SCREEN_DEVICE)
+        auto_exit_at = monotonic_ms() + (uint64_t)auto_exit_seconds * 1000u;
 
     for (;;) {
         if (auto_exit_at && monotonic_ms() >= auto_exit_at) {
@@ -2505,7 +2523,23 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
 
         int analog = analog_step(input.gamepad.thumb_ly, &screen_stick_latched);
         bool ui_frame = screen != SCREEN_BROWSER;
-        if (screen == SCREEN_HOME) {
+        if (screen == SCREEN_DEVICE) {
+            if ((pressed & INPUT_GAMEPAD_DPAD_UP) || analog < 0)
+                device_screen_move(-1);
+            if ((pressed & INPUT_GAMEPAD_DPAD_DOWN) || analog > 0)
+                device_screen_move(1);
+            int index = device_screen_cursor();
+            bool choose = (pressed & INPUT_GAMEPAD_A) != 0;
+            if (!choose && (pressed & (INPUT_GAMEPAD_BACK | INPUT_GAMEPAD_B))) {
+                index = storage_device_default_index();
+                choose = true;
+            }
+            if (choose && storage_device_choose(index)) {
+                home_activate();
+                screen = SCREEN_HOME;
+            }
+            pressed = 0;
+        } else if (screen == SCREEN_HOME) {
             if ((pressed & INPUT_GAMEPAD_DPAD_UP) || analog < 0)
                 home_move(-1);
             if ((pressed & INPUT_GAMEPAD_DPAD_DOWN) || analog > 0)
@@ -3402,7 +3436,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             hud_text(x, x >= PAGE_MARGIN + UI_X(200) ? UI_Y(36) : UI_Y(52), 1, 0xFFCCD9EA, hud.label);
         }
         if (screen != SCREEN_BROWSER) {
-            if (screen == SCREEN_HOME)
+            if (screen == SCREEN_DEVICE)
+                device_screen_draw(width, height);
+            else if (screen == SCREEN_HOME)
                 home_draw(width, height);
             else if (screen == SCREEN_MEDIA_BROWSER)
                 media_screen_draw(width, height);
@@ -3622,6 +3658,10 @@ int main(void)
 
     /* Ставим первым: падение на старте тоже должно оставить причину в журнале. */
     fault_install();
+
+    /* A8: до transport_start, чтобы cookies/settings/localStorage читались
+     * с уже выбранного накопителя. */
+    storage_device_init();
 
 #ifdef XB360_LAYOUT
     browser_layout_set_logger(xsdk_log_write);
