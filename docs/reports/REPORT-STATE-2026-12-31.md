@@ -57,6 +57,8 @@
   при нулевом grid — block-fallback.
 - Прокси не покрывает `video_range.c`; тёмной темы нет (всегда light).
 - Лицензионные отклонения Apache-2.0 в GPL-сборке — `LICENSES/THIRD-PARTY.md`.
-- GitHub Release v1.0.0: артефакты и release notes готовы; публикация
-  требует `GH_TOKEN`/`gh` (в среде сборки не заданы) — команда в `BUILD.md`
-  и `docs/reports/RELEASE-NOTES-v1.0.0.md`.
+- GitHub Release v1.0.0 опубликован:
+  <https://github.com/PS3Forever12/trickweb360/releases/tag/v1.0.0> — ассеты
+  `default.xex`, `default.xex.sha256`, `trickweb360-src-20261231.tar.gz`,
+  `trickweb360-src-20261231.tar.gz.sha256`; ветка `release/v1.0.0`, тег
+  `v1.0.0` (коммит `bd912176…`); ветка `main` не перезаписывалась.

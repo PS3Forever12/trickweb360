@@ -23,6 +23,8 @@ DOM, сеть на curl-xenon + mbedTLS + nghttp2. Наш код — мост DO
   отладочные/тестовые файлы (автозапуск и флаги), в релизе они не нужны.
 - `trickweb360-src-20261231.tar.gz` — исходники v1.0.0 (GPL-2.0 §3).
 - `docs/reports/REPORT-STATE-2026-12-31.md` — состояние на релиз.
+- GitHub Release v1.0.0: <https://github.com/PS3Forever12/trickweb360/releases/tag/v1.0.0>
+  (XEX, SHA-256, архив исходников; ветка `release/v1.0.0`).
 
 ## Запуск
 

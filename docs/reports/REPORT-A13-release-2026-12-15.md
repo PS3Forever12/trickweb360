@@ -5,8 +5,9 @@ L2 signoff, релизный комплект, README, архив исходни
 GitHub Release, черновик поста.
 **Итог:** комплект, исходники, документация и release notes готовы; XEX
 пересобран один раз (`TrickWeb360-a13`, он же `release/v1.0.0/default.xex`);
-L2 signoff и старт комплекта подтверждены на консоли. Публикация GitHub
-Release не выполнена — в среде нет `gh` и `GH_TOKEN` (команда готова).
+L2 signoff и старт комплекта подтверждены на консоли. GitHub Release
+**v1.0.0 опубликован**: <https://github.com/PS3Forever12/trickweb360/releases/tag/v1.0.0>
+(XEX, sha256, архив исходников и его sha256).
 
 ## 1. Сборка и проверки
 
@@ -124,21 +125,23 @@ exit: status 0
   что закрыто (P0–P8, A1–A13), проверки, ограничения и долги.
 - `docs/reports/RELEASE-NOTES-v1.0.0.md` — заметки для GitHub Release.
 
-## 7. GitHub Release v1.0.0 — подготовлено, публикация заблокирована
+## 7. GitHub Release v1.0.0 — опубликовано
 
-В среде нет `gh` и переменной `GH_TOKEN`, локальный git не имеет remote
-(`git remote -v` пуст), поэтому создать релиз и запушить репозиторий
-невозможно. Репозиторий `https://github.com/PS3Forever12/trickweb360`
-доступен (`git ls-remote` отвечает). Всё для публикации готово:
+GitHub Release v1.0.0 создан через GitHub API (токен передан владельцем,
+в файлы не записывался):
 
-- `docs/reports/RELEASE-NOTES-v1.0.0.md` (заголовок, описание, ограничения);
-- `release/v1.0.0/default.xex`, `default.xex.sha256`;
-- `trickweb360-src-20261231.tar.gz` + `.sha256`;
-- команда в `BUILD.md` (п. 7):
-  `gh release create v1.0.0 release/v1.0.0/default.xex
-  release/v1.0.0/default.xex.sha256 trickweb360-src-20261231.tar.gz --repo
-  PS3Forever12/trickweb360 --title 'TrickWeb360 v1.0.0' --notes-file
-  docs/reports/RELEASE-NOTES-v1.0.0.md`.
+- <https://github.com/PS3Forever12/trickweb360/releases/tag/v1.0.0>
+  (name «TrickWeb360 v1.0.0», notes — `RELEASE-NOTES-v1.0.0.md`);
+- git: коммит `bd9121763db19ebc4ac903cb0fa01037674f5063` (A13) отправлен в
+  новую ветку `release/v1.0.0` и тег `v1.0.0`; ветка `main` в репозитории
+  осталась прежней (история Test99, не связана с локальной — не перезаписана);
+- ассеты релиза (загружены, state=uploaded):
+  `default.xex` (11 096 064 Б),
+  `default.xex.sha256` (78 Б),
+  `trickweb360-src-20261231.tar.gz` (7 267 491 Б),
+  `trickweb360-src-20261231.tar.gz.sha256` (98 Б); sha256 архива —
+  `ae239deab5dbff0fade3a37c167d72932e6d9667edc143b30ed7f795ed107a97`;
+- тексты и команда публикации — `BUILD.md` п. 7, `RELEASE-NOTES-v1.0.0.md`.
 
 ## 8. Черновик поста
 
@@ -158,5 +161,5 @@ exit: status 0
 | README честный: 5–7 ограничений | ✅ 8 пунктов, в т.ч. YouTube/VK/DRM, ~12 с, Grid, iframe, прокси-видео, лицензии |
 | `verify-xb360.py` зелёный, `VSX=0` | ✅ 211 страниц, digests match, VSX=0, VMX=1752 |
 | архив `trickweb360-src-20261231.tar.gz` + REPORT-STATE | ✅ создан, распакован и проверен; `REPORT-STATE-2026-12-31.md` |
-| GitHub Release v1.0.0 | ⏸ артефакты и команда готовы; публикация требует `GH_TOKEN`/`gh` |
+| GitHub Release v1.0.0 | ✅ <https://github.com/PS3Forever12/trickweb360/releases/tag/v1.0.0> (ветка `release/v1.0.0`, тег `v1.0.0`, 4 ассета) |
 | черновик поста Habr/Reddit/GBAtemp | ✅ `POST-habr-reddit-gbatemp-v1.0.0.md` |
