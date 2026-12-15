@@ -922,6 +922,8 @@ struct engine {
     unsigned nodes = 0;
     /* A9: сколько элементов получили вычисленный display:grid / inline-grid. */
     unsigned grid_nodes = 0;
+    /* A11: style="" всех элементов — для счётчика var()/@media. */
+    std::string inline_css;
 
     /* ---------- шрифты ---------- */
 
@@ -1456,7 +1458,13 @@ struct engine {
                                               : std::string();
                 if (name == "id") hl_node_set_id(n, value.c_str());
                 else if (name == "class") hl_node_set_class(n, value.c_str());
-                else if (name == "style") hl_node_set_inline_style(n, value.c_str());
+                else if (name == "style") {
+                    hl_node_set_inline_style(n, value.c_str());
+                    if (inline_css.size() < 1024 * 1024) {
+                        inline_css += value;
+                        inline_css += ';';
+                    }
+                }
                 else hl_node_set_attr(n, name.c_str(), value.c_str());
             }
             if (tag == "table" || tag == "td" || tag == "th" || tag == "col" || tag == "colgroup")
@@ -2847,6 +2855,192 @@ struct engine {
     unsigned stat_display_none = 0;   /* сколько поддеревьев отсечено по display:none */
 };
 
+/* A11: var() и @media. Счётчики по авторскому CSS (style, link, style=""):
+ * vars — сколько раз в CSS встречается var( (подстановок), media — сколько
+ * блоков @media, applied — сколько их условий истинны в данном вьюпорте.
+ * Сам разбор и подстановку делает htmlayout; здесь только минимальная оценка
+ * условий для счётчика: min/max-width/height, orientation,
+ * prefers-color-scheme (в сборке всегда light), resolution, screen/print/all,
+ * and/not/запятые и простая range-форма (width >= Npx). */
+struct css_feature_stats {
+    unsigned vars = 0, media = 0, applied = 0;
+};
+
+std::string css_trim_lower(std::string text)
+{
+    size_t begin = 0, end = text.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(text[begin])))
+        ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1])))
+        --end;
+    text = text.substr(begin, end - begin);
+    for (char &c : text)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+float css_media_number(const std::string &value)
+{
+    char *end = nullptr;
+    const float number = std::strtof(value.c_str(), &end);
+    return end == value.c_str() ? -1.0f : number;
+}
+
+bool css_media_feature(const std::string &raw, float vw, float vh)
+{
+    const std::string f = css_trim_lower(raw);
+    if (f.empty())
+        return false;
+    const size_t colon = f.find(':');
+    if (colon == std::string::npos) {
+        /* range-форма: [feature|value] op [value|feature] */
+        const size_t op = f.find_first_of("<>=");
+        if (op == std::string::npos)
+            return true;                /* булева фича вроде (color) */
+        std::string left = css_trim_lower(f.substr(0, op));
+        std::string right = css_trim_lower(f.substr(op + 1));
+        bool op_le = false, op_ge = false, strict_left = false;
+        if (right.rfind("=", 0) == 0) {
+            right = css_trim_lower(right.substr(1));
+            if (f[op] == '<') op_le = true;
+            else op_ge = true;
+        } else {
+            if (f[op] == '<') { op_le = true; strict_left = true; }
+            else op_ge = true;
+        }
+        float feature = -1.0f, number = -1.0f;
+        if (left == "width") { feature = vw; number = css_media_number(right); }
+        else if (left == "height") { feature = vh; number = css_media_number(right); }
+        else if (right == "width") { feature = vw; number = css_media_number(left); }
+        else if (right == "height") { feature = vh; number = css_media_number(left); }
+        if (feature < 0 || number < 0)
+            return false;
+        if (op_le) return strict_left ? feature < number : feature <= number;
+        return strict_left ? feature > number : feature >= number;
+    }
+    const std::string name = css_trim_lower(f.substr(0, colon));
+    const std::string value = css_trim_lower(f.substr(colon + 1));
+    if (name == "prefers-color-scheme")
+        return value == "light";
+    if (name == "orientation") {
+        const bool portrait = vh >= vw;
+        return value == (portrait ? "portrait" : "landscape");
+    }
+    if (name == "resolution" || name == "-webkit-device-pixel-ratio") {
+        const float number = css_media_number(value);
+        if (number < 0)
+            return false;
+        float dppx = number;
+        if (value.find("dpi") != std::string::npos) dppx = number / 96.0f;
+        else if (value.find("dpcm") != std::string::npos) dppx = number * 2.54f / 96.0f;
+        return std::fabs(dppx - 1.0f) < 1e-4f;
+    }
+    const float number = css_media_number(value);
+    if (number < 0)
+        return false;
+    if (name == "min-width") return vw >= number;
+    if (name == "max-width") return vw <= number;
+    if (name == "width") return std::fabs(vw - number) < 1e-4f;
+    if (name == "min-height") return vh >= number;
+    if (name == "max-height") return vh <= number;
+    if (name == "height") return std::fabs(vh - number) < 1e-4f;
+    return false;                       /* неизвестная фича движок тоже не применяет */
+}
+
+bool css_media_single(std::string q, float vw, float vh)
+{
+    q = css_trim_lower(q);
+    if (q.empty())
+        return true;
+    if (q.compare(0, 4, "not ") == 0)
+        return !css_media_single(q.substr(4), vw, vh);
+    if (q.compare(0, 5, "only ") == 0)
+        q = css_trim_lower(q.substr(5));
+    if (q[0] != '(') {
+        const std::string type = q.substr(0, q.find_first_of(" ("));
+        if (type != "screen" && type != "all")
+            return false;
+        const size_t open = q.find('(');
+        if (open == std::string::npos)
+            return true;
+        q = q.substr(open);
+    }
+    bool any = false;
+    for (size_t k = 0; k < q.size();) {
+        if (q[k] == '(') {
+            int level = 1;
+            size_t j = k + 1;
+            for (; j < q.size() && level; ++j) {
+                if (q[j] == '(') ++level;
+                else if (q[j] == ')') --level;
+            }
+            if (level)
+                return false;
+            any = true;
+            if (!css_media_feature(q.substr(k + 1, j - k - 2), vw, vh))
+                return false;
+            k = j;
+        } else {
+            ++k;
+        }
+    }
+    return any;
+}
+
+bool css_media_matches(const std::string &query, float vw, float vh)
+{
+    /* список через запятую: достаточно любого */
+    int depth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= query.size(); ++i) {
+        const char c = i < query.size() ? query[i] : ',';
+        if (c == '(') ++depth;
+        else if (c == ')' && depth) --depth;
+        if ((c == ',' && depth == 0) || i == query.size()) {
+            if (css_media_single(query.substr(start, i - start), vw, vh))
+                return true;
+            start = i + 1;
+        }
+    }
+    return false;
+}
+
+void scan_css_features(const std::string &css, float vw, float vh, css_feature_stats &stats)
+{
+    const size_t length = css.size();
+    size_t i = 0;
+    while (i < length) {
+        if (css[i] == '/' && i + 1 < length && css[i + 1] == '*') {
+            const size_t end = css.find("*/", i + 2);
+            i = end == std::string::npos ? length : end + 2;
+            continue;
+        }
+        if (css.compare(i, 4, "var(") == 0) {
+            ++stats.vars;
+            i += 4;
+            continue;
+        }
+        if (css[i] == '@' && css.compare(i, 6, "@media") == 0) {
+            const size_t after = i + 6;
+            const bool boundary = after >= length ||
+                !(std::isalnum(static_cast<unsigned char>(css[after])) ||
+                  css[after] == '-' || css[after] == '_');
+            if (boundary) {
+                const size_t brace = css.find('{', after);
+                if (brace != std::string::npos) {
+                    const std::string condition = css.substr(after, brace - after);
+                    ++stats.media;
+                    if (css_media_matches(condition, vw, vh))
+                        ++stats.applied;
+                    i = brace + 1;
+                    continue;
+                }
+            }
+        }
+        ++i;
+    }
+}
+
 /* A9: Grid. Считаем элементы с ВЫЧИСЛЕННЫМ display:grid / inline-grid — после
  * каскада (как просили: «grep по computed style перед layout»), поэтому
  * учитываются <style>, style="", внешние листы, @media, var() и shorthand.
@@ -3017,6 +3211,14 @@ extern "C" struct browser_layout *browser_layout_open_viewport(const char *html,
         const float vp_w = static_cast<float>(e->layout_width);
         const float vp_h = static_cast<float>(e->layout_height);
         log("DEBUG VIEWPORT: width=%.0f height=%.0f", vp_w, vp_h);
+        {
+            /* A11: сколько в документе var() и @media и что из @media применилось. */
+            css_feature_stats features;
+            for (size_t i = 0; i < e->css_texts.size(); ++i)
+                scan_css_features(e->css_texts[i], vp_w, vp_h, features);
+            scan_css_features(e->inline_css, vp_w, vp_h, features);
+            log("layout: vars=%u media=%u applied=%u", features.vars, features.media, features.applied);
+        }
         const clock::time_point styles_started = clock::now();
         hl_document_resolve_styles_at(e->doc, vp_w, vp_h);
         const unsigned styles_ms = ms_since(styles_started);
