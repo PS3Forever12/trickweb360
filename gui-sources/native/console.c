@@ -2434,6 +2434,9 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
 #endif
     struct browser_pointer pointer = {(int)width / 2, (int)height / 2, false};
     bool pointer_aimed = false;
+    /* A13/L2 signoff: разовый клик A из game:/click.txt (x,y или auto). */
+    bool click_injected = false;
+    uint64_t click_poll_at = 0;
     index_page(&scroll, nav->result, columns);
     home_init();
     if (storage_device_needs_prompt()) {
@@ -2612,6 +2615,50 @@ static void show(uint32_t width, uint32_t height, struct navigation *initial, bo
             (pressed & INPUT_GAMEPAD_BACK)) {
             diagnostics = !diagnostics;
             pressed = 0;
+        }
+
+        /* A13/L2 signoff: разовый клик A из game:/click.txt — x,y в пикселях
+         * экрана или "auto" (первая ссылка в раскладке). Идёт тем же путём,
+         * что и геймпад: указатель → page_point_of_pointer → hit-test →
+         * строка click: A href=… target=…. Файл нужен только приёмке. */
+        if (!click_injected && screen == SCREEN_BROWSER && !working && panel == PAGE &&
+            nav->image.pixels && nav->layout && monotonic_ms() >= click_poll_at) {
+            click_poll_at = monotonic_ms() + 200;
+            FILE *click_file = fopen("game:/click.txt", "rb");
+            if (click_file) {
+                char spec[64] = {0};
+                int cx = -1, cy = -1;
+                if (fgets(spec, sizeof(spec), click_file) &&
+                    (sscanf(spec, "%d,%d", &cx, &cy) != 2 && sscanf(spec, "%d %d", &cx, &cy) != 2)) {
+                    cx = -1;
+                    cy = -1;
+                }
+                fclose(click_file);
+                if (cx < 0 || cy < 0) {
+                    char href[BROWSER_URL_BYTES], id[16];
+                    for (unsigned sy = 0; sy < nav->image.height && cx < 0; sy += 8) {
+                        for (unsigned sx = 0; sx < nav->image.width; sx += 8) {
+                            if (browser_layout_click_target(nav->layout, sx, sy, href, sizeof(href),
+                                                            id, sizeof(id))) {
+                                cx = g_display.page_width ?
+                                    (int)((uint64_t)sx * g_display.page_width / nav->image.width) : (int)sx;
+                                cy = (int)g_display.page_offset_y + (g_display.page_height ?
+                                    (int)((uint64_t)sy * g_display.page_height / nav->image.height) : (int)sy);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (cx >= 0 && cy >= 0 && cx < (int)width && cy < (int)height) {
+                    pointer.x = cx;
+                    pointer.y = cy;
+                    pointer.visible = true;
+                    pointer_aimed = true;
+                    pressed |= INPUT_GAMEPAD_A;
+                    click_injected = true;
+                    xsdk_log_write("click: injected at=%d,%d", cx, cy);
+                }
+            }
         }
 
         int analog = analog_step(input.gamepad.thumb_ly, &screen_stick_latched);
