@@ -6,11 +6,10 @@
 #include "storage_device.h"
 
 #include <ctype.h>
-#ifdef XB360_VIDEO
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <unistd.h>
-#endif
 #include <curl/curl.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -20,6 +19,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -123,12 +123,151 @@ static void share_unlock(CURL *handle, curl_lock_data data, void *user)
  * список libcurl (CURLINFO_COOKIELIST, строки уже в формате Netscape) сами.
  * Общий CURLSH-lock не тронут: cookie_mutex остаётся в share_lock/share_unlock. */
 
-/* A7: прокси из settings.ini (строки proxy=, http_proxy=, https_proxy=). */
+/* A7/A10: прокси из settings.ini (строки proxy=, http_proxy=, https_proxy=).
+ * A10: socks5h://host:port — DNS разрешает прокси (локальной утечки нет),
+ * socks5://host:port, socks4a://, http:// и https://; строка без схемы
+ * считается http://. Один и тот же settings_proxy ставится CURLOPT_PROXY
+ * каждому новому handle в configure_easy() — страницы, fetch, CSS и картинки. */
 static char settings_proxy[256];
+static char proxy_mode[16];      /* socks5h | socks5 | socks4a | socks4 | http | https */
+static char proxy_host[128];     /* только для лога и проверки связи */
+static char proxy_port[8];
+
+static unsigned short proxy_default_port(const char *mode)
+{
+    if (!strcmp(mode, "socks5h") || !strcmp(mode, "socks5") ||
+        !strcmp(mode, "socks4a") || !strcmp(mode, "socks4"))
+        return 1080;
+    return 80;
+}
+
+/* Разбор proxy-URL: mode, host, port. Схема не из списка → false. */
+static bool proxy_parse(const char *value)
+{
+    proxy_mode[0] = proxy_host[0] = proxy_port[0] = 0;
+    const char *at = value;
+    const char *sep = strstr(value, "://");
+    if (sep) {
+        const size_t n = (size_t)(sep - value);
+        if (!n || n >= sizeof(proxy_mode))
+            return false;
+        for (size_t i = 0; i < n; ++i) {
+            char c = value[i];
+            if (c >= 'A' && c <= 'Z')
+                c = (char)(c - 'A' + 'a');
+            proxy_mode[i] = c;
+        }
+        proxy_mode[n] = 0;
+        if (strcmp(proxy_mode, "socks5h") && strcmp(proxy_mode, "socks5") &&
+            strcmp(proxy_mode, "socks4a") && strcmp(proxy_mode, "socks4") &&
+            strcmp(proxy_mode, "http") && strcmp(proxy_mode, "https"))
+            return false;
+        at = sep + 3;
+    } else {
+        snprintf(proxy_mode, sizeof(proxy_mode), "http");
+    }
+    const char *userinfo = strrchr(at, '@');
+    if (userinfo)
+        at = userinfo + 1;
+    const char *host_start = at;
+    const char *host_end = NULL;
+    const char *port_start = NULL;
+    if (*at == '[') {
+        host_start = at + 1;
+        host_end = strchr(host_start, ']');
+        if (!host_end)
+            return false;
+        if (host_end[1] == ':')
+            port_start = host_end + 2;
+    } else {
+        host_end = at + strcspn(at, ":/?#");
+        if (*host_end == ':')
+            port_start = host_end + 1;
+    }
+    const size_t host_length = (size_t)(host_end - host_start);
+    if (!host_length || host_length >= sizeof(proxy_host))
+        return false;
+    memcpy(proxy_host, host_start, host_length);
+    proxy_host[host_length] = 0;
+    if (port_start) {
+        const size_t port_length = strcspn(port_start, "/?#");
+        if (!port_length || port_length >= sizeof(proxy_port))
+            return false;
+        for (size_t i = 0; i < port_length; ++i)
+            if (port_start[i] < '0' || port_start[i] > '9')
+                return false;
+        memcpy(proxy_port, port_start, port_length);
+        proxy_port[port_length] = 0;
+    } else {
+        snprintf(proxy_port, sizeof(proxy_port), "%u", proxy_default_port(proxy_mode));
+    }
+    return true;
+}
+
+/* A10: быстрая проверка связи с прокси для лога (неблокирующая: 1,5 с). */
+static bool proxy_probe(int timeout_ms)
+{
+    if (!proxy_host[0] || !proxy_port[0])
+        return false;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *list = NULL;
+    if (getaddrinfo(proxy_host, proxy_port, &hints, &list) != 0 || !list)
+        return false;
+    bool connected = false;
+    for (struct addrinfo *ai = list; ai && !connected; ai = ai->ai_next) {
+        const int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0)
+            continue;
+        const int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0)
+            (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+            connected = true;
+        } else if (errno == EINPROGRESS) {
+            fd_set writable;
+            FD_ZERO(&writable);
+            FD_SET(fd, &writable);
+            struct timeval wait;
+            wait.tv_sec = timeout_ms / 1000;
+            wait.tv_usec = (timeout_ms % 1000) * 1000;
+            if (select(fd + 1, NULL, &writable, NULL, &wait) > 0) {
+                int error = 0;
+                socklen_t length = sizeof(error);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0)
+                    connected = true;
+            }
+        }
+        close(fd);
+    }
+    freeaddrinfo(list);
+    return connected;
+}
+
+/* A10: строка в лог: proxy: mode=<mode> host=<host> status=connected|unreachable
+ * либо proxy: disabled (причина — только при ошибке в настройке). */
+static void proxy_log_state(const char *disabled_reason)
+{
+    if (!settings_proxy[0]) {
+        if (disabled_reason)
+            timing_note("proxy: disabled reason=%s", disabled_reason);
+        else
+            timing_note("proxy: disabled");
+        transport_flush_timings();
+        return;
+    }
+    const bool connected = proxy_probe(1500);
+    timing_note("proxy: mode=%s host=%s status=%s", proxy_mode, proxy_host,
+                connected ? "connected" : "unreachable");
+    transport_flush_timings();
+}
 
 static void settings_load_proxy(void)
 {
     settings_proxy[0] = 0;
+    proxy_mode[0] = proxy_host[0] = proxy_port[0] = 0;
     /* A8: settings.ini лежит на выбранном накопителе; game: и HDD — запасные. */
     char chosen[160] = {0};
     const char *paths[3] = {0};
@@ -175,6 +314,17 @@ static void settings_load_proxy(void)
             }
         }
         fclose(file);
+    }
+    /* A10: разобрать схему/хост и один раз написать состояние прокси. */
+    if (settings_proxy[0]) {
+        if (!proxy_parse(settings_proxy)) {
+            settings_proxy[0] = 0;
+            proxy_log_state("scheme");
+            return;
+        }
+        proxy_log_state(NULL);
+    } else {
+        proxy_log_state(NULL);
     }
 }
 

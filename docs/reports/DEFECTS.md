@@ -43,3 +43,12 @@ PNG совпал побайтово, но `styles` не упал на 5 % (310 �
 `Network error: curl 48`. Исправление — пересобрать `curl-xenon` без
 `CURL_DISABLE_PROXY` (и перепроверить `proxy=` на консоли); до этого проверка
 origin `pspx.ru` через прокси невозможна.
+
+**Закрыто A10 (15.12.2026).** `build-release` переконфигурирован с
+`-DCURL_DISABLE_PROXY=OFF` (в `configure-release.sh` флаг теперь задан явно),
+`curl_config.h` больше не определяет `CURL_DISABLE_PROXY`; XEX
+`73142452…` (11 075 584 Б, +81 КБ). На консоли `CURLOPT_PROXY` работает:
+`proxy = socks5h://…` и `proxy = http://…` → pspx.ru через socks5h грузится
+(24 339 Б, 33 картинки, css=1), httpbin.org/ip через socks5h показывает IP
+прокси (`104.28.225.188`), без прокси — прямой (`37.113.164.195`), везде
+`exit: status 0`. Отчёт — `REPORT-A10-proxy-2026-12-15.md`.
